@@ -161,6 +161,71 @@ def test_anchor_relative_time_and_resolve_time_window() -> None:
     assert resolve_source_filter("规划").schedule_only is True  # type: ignore[union-attr]
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "以后天天直播",
+        "以前天天熬夜",
+        "今后天气转凉再说",
+        "目前天气不错",
+        "然后晚上去看电影",
+        "结束后晚上再聊",
+        "雨后天晴",
+        "三天后天气会变好",
+        "长大后天天加班",
+        "如今天气多变",
+        "当今天下大势",
+        "刷到今日头条的新闻",
+        "唱了明日方舟的歌",
+        "明天会更好这首歌很好听",
+        "性格是后天养成的",
+        "读完了《明天》和《后天》",
+    ],
+)
+def test_anchor_relative_time_keeps_non_date_words(text: str) -> None:
+    """字面含有相对日期字样、实际不是日期的词语必须逐字保留。"""
+    assert anchor_relative_time(text, anchor_day="2026-12-06") == text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("大前天刚播过", "12月3日刚播过"),
+        ("大后天去看展", "12月9日去看展"),
+        ("大后天晚上去看展", "12月9日晚上去看展"),
+        ("大后晚上去看展", "12月9日晚上去看展"),
+        ("以后天天直播，后天先试播", "以后天天直播，12月8日先试播"),
+        ("然后后天开播", "然后12月8日开播"),
+        ("从前天开始练歌", "从12月4日开始练歌"),
+        ("后天天气不错", "12月8日天气不错"),
+        ("假如今天下午下雨", "假如12月6日下午下雨"),
+        ("生日后天过", "生日12月8日过"),
+        ("他说明天请假", "他说12月7日请假"),
+    ],
+)
+def test_anchor_relative_time_converts_real_dates(text: str, expected: str) -> None:
+    """跳过非日期词语的同时，相邻的真实相对日期仍要换算，「大前天/大后天」按三天计。"""
+    assert anchor_relative_time(text, anchor_day="2026-12-06") == expected
+
+
+def test_query_time_window_handles_non_date_words() -> None:
+    """查询侧与存储侧口径一致：识别「大前天/大后天」，不把跨词拼接与固定名称当成时间条件。"""
+    ref = _ms(2026, 12, 6, 13, 50)
+    past, rest = extract_time_window_from_query("大前天聊了什么", reference_ms=ref)
+    assert past is not None and past.day_keys == ("2026-12-03",)
+    assert rest == "聊了什么"
+    night, _ = extract_time_window_from_query("大后天晚上有什么安排", reference_ms=ref)
+    assert night is not None and night.day_keys == ("2026-12-09",)
+    assert night.slot_keys == ("evening", "late_night")
+
+    for query in ("以前天天直播吗", "然后晚上播了什么", "明日方舟聊过吗"):
+        assert extract_time_window_from_query(query, reference_ms=ref) == (None, query)
+
+    # 前面有非日期词语时，后面真正的时间词仍要识别
+    mixed, _ = extract_time_window_from_query("明日方舟是昨天聊的吗", reference_ms=ref)
+    assert mixed is not None and mixed.day_keys == ("2026-12-05",)
+
+
 @pytest.mark.asyncio
 async def test_synthesis_persists_absolute_dates_and_prevents_rollover_drift(tmp_path) -> None:
     """验证整理落库的纪要/约定/话题/主线与跨日摘要全部换算为绝对日期，不再发生跨日套娃漂移。"""
