@@ -215,7 +215,7 @@ MaiGO 对各端是可选依赖：调用时设置较短的超时，服务未启�
 
 开播前调用一次签出接口 `POST /api/v1/sessions/checkout`，一次性获取本场所需的全部内容：稳定背景、未兑现的约定、待聊话题，以及跨端人物档案（哪些平台账号属于同一个人）。下播后调用一次签入接口 `POST /api/v1/sessions/{checkout_id}/checkin`，回传本场纪要、约定的进展以及人物互动。签入会立即触发一次整理，群聊端下次取背景时即可看到本场直播的结果。Amaidesu 的接入方式见协议文档第 4.1 节。
 
-Python 写的接入端可以直接用 [`packages/maigo-client/`](packages/maigo-client/README.md)，它封装了上述接口、错误分类和实时通知。
+Python 写的接入端可以直接用 [`packages/maigo-client/`](packages/maigo-client/README.md)，它封装了上述接口、错误分类、实时通知和断线补发。
 
 **自己写的脚本**
 

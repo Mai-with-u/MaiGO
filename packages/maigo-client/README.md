@@ -1,6 +1,6 @@
 # maigo-client
 
-MaiGO 接入端共用的异步 Python 客户端。它负责发请求、归类失败和订阅实时通知。上报什么、背景怎么放进提示词，由各接入端自己决定。
+MaiGO 接入端共用的异步 Python 客户端。它负责发请求、归类失败、订阅实时通知，以及断线后补发。上报什么、背景怎么放进提示词，由各接入端自己决定。
 
 需要 Python 3.12 以上，唯一的直接依赖是 `httpx`。许可证与 MaiGO 相同（MIT）。
 
@@ -41,3 +41,20 @@ finally:
 实时接口默认 5 秒超时，签入与批量写入默认 30 秒，都可以在构造时或单次调用时改。默认不读取系统代理变量；要经代理访问时传 `trust_env=True`。
 
 `stream_notifications()` 逐条产出 `(事件名, 数据)`。它不会自动重连，断线后由接入端决定等多久再连。
+
+## 断线补发
+
+```python
+from pathlib import Path
+
+from maigo_client import MaiGOAuthError, PendingItem, PendingKind, PendingQueue
+
+queue = PendingQueue(Path("data/maigo_pending.jsonl"))
+queue.append(PendingItem(PendingKind.EVENT, event["idempotency_key"], event))
+
+result = await queue.replay(client)
+if isinstance(result.error, MaiGOAuthError):
+    ...  # 停止补发，提示检查令牌
+```
+
+内容先写进文件，再按次序发送。被拒收的条目会去掉并放进 `result.rejected`；令牌有问题或服务不可用时停下，剩下的留到下一轮。一个文件只能由一个进程使用。
