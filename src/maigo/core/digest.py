@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from maigo.config import SynthesizerConfig
@@ -35,7 +35,7 @@ from maigo.core.interactions import (
 )
 from maigo.core.interests import InterestEngine, infer_sentiment_from_text
 from maigo.core.models import DailyChronicleRow, ExperienceEventRow, TopicSeedRow
-from maigo.core.privacy import sanitize_for_model
+from maigo.core.privacy import allowed_visibilities, sanitize_for_model
 from maigo.core.time_anchor import anchor_relative_time
 from maigo.runtime import ClockMs, get_logger, now_ms
 from maigo.storage.db import MaiGODatabase
@@ -289,16 +289,63 @@ class ChronicleSynthesizer:
         slot_key: str,
         valid_events: Sequence[ExperienceEventRow],
     ) -> Optional[SlotSynthesisDraft]:
+        """按可见范围分开请求整理模型，保证私聊内容进不了公开版、群聊版与各视图共用的字段。
+
+        触发条件：每个时段整理，以及空闲期补写规则回落的时段时调用；
+        处理顺序：先只用公开与群聊事件整理出公开版、群聊版、情绪、未完事项、话题与主线，
+        时段内有私聊事件时再带上全部事件单独请求一次，只取其中的私聊版正文与出自私聊的观点约定；
+        模型没见过私聊内容就写不出来，不依赖它听从提示词。任一次请求失败都返回 None，整段回落规则整理。
+        """
         if self._llm is None or not valid_events:
             return None
+        shareable_scopes = allowed_visibilities("public")
+        shareable = [ev for ev in valid_events if ev.visibility in shareable_scopes]
+        private_ids = {ev.id for ev in valid_events if ev.visibility not in shareable_scopes}
+
+        shared_draft = SlotSynthesisDraft(body="", public_body="", group_body="")
+        if shareable:
+            requested = await self._request_draft(
+                day_key=day_key, slot_key=slot_key, events=shareable, background_scopes=shareable_scopes
+            )
+            # 没有私聊事件的时段到此为止，仍然只请求一次
+            if requested is None or not private_ids:
+                return requested
+            shared_draft = requested
+
+        full_draft = await self._request_draft(
+            day_key=day_key,
+            slot_key=slot_key,
+            events=valid_events,
+            background_scopes=allowed_visibilities("private"),
+        )
+        if full_draft is None:
+            return None
+        # 观点约定按出处事件的可见范围入账，所以这次请求里只收出处确为私聊事件的，
+        # 防止模型把私聊内容挂到群聊事件名下而变成群聊可见
+        private_anchors = [cand for cand in full_draft.anchors if cand.source_event_id in private_ids]
+        return replace(shared_draft, body=full_draft.body, anchors=[*shared_draft.anchors, *private_anchors])
+
+    async def _request_draft(
+        self,
+        *,
+        day_key: str,
+        slot_key: str,
+        events: Sequence[ExperienceEventRow],
+        background_scopes: Sequence[str],
+    ) -> Optional[SlotSynthesisDraft]:
+        """用给定事件请求一次整理模型；已有观点与主线只附带 ``background_scopes`` 范围内的。"""
+        if self._llm is None:
+            return None
         # 送入外部模型前先降噪并限定条数，降低长时段整理超时概率
-        focused = prioritize_slot_events(valid_events, max_events=40)
+        focused = prioritize_slot_events(events, max_events=40)
         with_ctx = getattr(self._llm, "summarize_slot_with_context", None)
         if callable(with_ctx):
             stances, arcs = await self._db.run(
                 lambda c: (
-                    self._anchors.list_anchors(c, anchor_type="stance", statuses=["active"], limit=10),
-                    self._arcs.list_arcs(c, statuses=["active"], limit=6),
+                    self._anchors.list_anchors(
+                        c, anchor_type="stance", statuses=["active"], visibilities=background_scopes, limit=10
+                    ),
+                    self._arcs.list_arcs(c, statuses=["active"], visibilities=background_scopes, limit=6),
                 )
             )
             return await with_ctx(
