@@ -75,6 +75,8 @@ class _RelativeLeakingLLM:
                     summary="昨晚在游戏里修灯塔时遇到暴风雨",
                     reaction="今晚再去看看进展",
                     source_event_id=first_id,
+                    # 自己在游戏里的经历属于自身谈资；标成外界见闻会被当作群聊复述拦下，走不到日期换算
+                    scope_type="self",
                 )
             ],
             arcs=[
