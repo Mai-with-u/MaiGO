@@ -35,7 +35,7 @@ from maigo.core.interactions import (
 )
 from maigo.core.interests import InterestEngine, infer_sentiment_from_text
 from maigo.core.models import DailyChronicleRow, ExperienceEventRow, TopicSeedRow
-from maigo.core.privacy import allowed_visibilities, sanitize_for_model
+from maigo.core.privacy import allowed_visibilities, can_supersede, sanitize_for_model
 from maigo.core.time_anchor import anchor_relative_time
 from maigo.runtime import ClockMs, get_logger, now_ms
 from maigo.storage.db import MaiGODatabase
@@ -822,8 +822,26 @@ class ChronicleSynthesizer:
                     )
                     if sim_cand is not None and not _has_opposite_stance_polarity(clean_content, sim_cand.content):
                         existing = sim_cand
+            # 私下先改了口、后来又公开说了同一观点：那条私聊条目公开场合看不到，不能当成“已经记过”而跳过，
+            # 否则公开改口永远不生效。照常新建可见范围更广的条目，并在下面让它接替私聊条目，免得两条并存
+            narrower_id: Optional[int] = None
+            if (
+                existing is not None
+                and resolved_type == "stance"
+                and cand.status not in ("closed", "void")
+                and not can_supersede(existing.visibility, src.visibility)
+            ):
+                narrower_id = existing.id
+                existing = None
             if existing is not None:
                 if cand.status in ("closed", "void") and existing.status != cand.status:
+                    # 私聊里收回公开说过的观点：公开场合仍按旧立场，直到她公开改口。约定不受此限，任一端兑现即全局关闭
+                    if resolved_type == "stance" and not can_supersede(src.visibility, existing.visibility):
+                        logger.info(
+                            f"保留公开观点，不因私聊收回而作废: event_id={src.id} anchor_id={existing.id} "
+                            f"可见范围 {src.visibility} -> {existing.visibility}"
+                        )
+                        continue
                     self._anchors.update(conn, existing.id, status=cand.status, note=cand.note or existing.note)
                     updated += 1
                 continue
@@ -868,9 +886,18 @@ class ChronicleSynthesizer:
             created += 1
             index_items.append(("anchor", created_row.id, clean_content))
 
-            if cand.supersedes_id is not None and resolved_type == "stance":
-                old_row = self._anchors.get_by_id(conn, cand.supersedes_id)
-                if old_row is not None and old_row.anchor_type == "stance" and old_row.status == "active":
+            if resolved_type == "stance":
+                for old_id in dict.fromkeys((cand.supersedes_id, narrower_id)):
+                    old_row = self._anchors.get_by_id(conn, old_id) if old_id is not None else None
+                    if old_row is None or old_row.anchor_type != "stance" or old_row.status != "active":
+                        continue
+                    # 私聊里改口不取代公开或群聊说过的观点：两条都留着，私聊场合两条都看得到，公开场合仍是旧立场
+                    if not can_supersede(created_row.visibility, old_row.visibility):
+                        logger.info(
+                            f"保留旧观点，不被可见范围更窄的新观点取代: old_id={old_row.id} new_id={created_row.id} "
+                            f"可见范围 {old_row.visibility} -> {created_row.visibility}"
+                        )
+                        continue
                     self._anchors.supersede(conn, old_row.id, created_row.id)
                     updated += 1
         return created, updated, blocked, index_items
