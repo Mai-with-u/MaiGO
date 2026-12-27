@@ -237,6 +237,14 @@ def test_bidirectional_realtime_signal_and_live_status_flow(tmp_path: Path) -> N
         assert unfin.status_code == 200
         unfin_id = unfin.json()["signal"]["id"]
 
+        # 发起人的账号已绑定到具体人物，签入转正时约定会记到此人名下
+        person_id = client.post("/api/v1/dashboard/persons", json={"display_name": "群友乙"}).json()["person"]["id"]
+        bound = client.post(
+            "/api/v1/dashboard/persons/bind",
+            json={"person_id": person_id, "platform": "qq", "external_id": "8100002", "external_name": "群友乙"},
+        )
+        assert bound.status_code == 200
+
         # 9. 下播签入：未完成的行动请求自动转正为待兑现约定
         clock.advance(60_000)
         ci = client.post(
@@ -246,12 +254,24 @@ def test_bidirectional_realtime_signal_and_live_status_flow(tmp_path: Path) -> N
         assert ci.status_code == 200
         assert ci.json()["updated_promises"] >= 1
 
-        # 核实未完成事项已被记入 open_promises，且原信令状态标为 expired
-        after_ctx = client.get(
-            "/api/v1/views/context", params={"branch_id": "maibot", "target_visibility": "group"}
-        ).json()
-        promise_texts = [p["content"] for p in after_ctx["open_promises"]]
-        assert "给西边仓库补一组木板" in promise_texts
+        def _open_promises(**params: str) -> dict[str, dict]:
+            view = client.get("/api/v1/views/context", params=params).json()
+            return {p["content"]: p for p in view["open_promises"]}
+
+        # 发起人在场时，群聊端拿到转正后的约定，且只拿到此人名下的这一条
+        requester_present = _open_promises(branch_id="maibot", target_visibility="group", active_actors="qq:8100002")
+        assert list(requester_present) == ["给西边仓库补一组木板"]
+        assert requester_present["给西边仓库补一组木板"]["target_person_id"] == person_id
+        # 发起人不在场时，群聊端不提这条约定
+        assert "给西边仓库补一组木板" not in _open_promises(branch_id="maibot", target_visibility="group")
+
+        # 直播端能看到全部未兑现约定，包括第 1 步没绑定到具体人物的那条；私聊请求转成的约定不外泄
+        live_promises = _open_promises(branch_id="amaidesu", target_visibility="public")
+        assert "给西边仓库补一组木板" in live_promises
+        assert live_promises["下次开播记得修一下刷石机"]["target_person_id"] is None
+        assert "顺手检查仓库北门火把" not in live_promises
+
+        # 原信令状态标为 expired
         sigs_after = client.get(f"/api/v1/sessions/{checkout_id}/signals").json()["signals"]
         unfin_row = next(s for s in sigs_after if s["id"] == unfin_id)
         assert unfin_row["status"] == "expired"
