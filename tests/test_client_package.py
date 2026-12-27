@@ -150,6 +150,38 @@ async def test_network_error_and_total_timeout_are_unavailable() -> None:
             await client.close()
 
 
+async def test_batch_writes_get_longer_time_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """签入与批量写入要等整批落盘，时限比实时接口长；单次调用指定的时限优先。"""
+    limits: List[float] = []
+    real_timeout = asyncio.timeout
+
+    def record_timeout(delay: float) -> asyncio.Timeout:
+        limits.append(delay)
+        return real_timeout(delay)
+
+    monkeypatch.setattr(asyncio, "timeout", record_timeout)
+    client = _mock_client(lambda _request: httpx.Response(200, json={}))
+    try:
+        await client.heartbeat("co-1", {})
+        await client.recall(query="灯塔")
+        assert limits == [5.0, 5.0]
+        limits.clear()
+
+        await client.checkin("co-1", {})
+        await client.post_events([])
+        await client.ingest_archive({})
+        await client.ingest_knowledge({})
+        await client.post_board_message({})
+        assert limits == [30.0] * 5
+        limits.clear()
+
+        await client.upload_media(b"")
+        await client.checkin("co-1", {}, timeout_ms=45_000)
+        assert limits == [10.0, 45.0]
+    finally:
+        await client.close()
+
+
 async def test_path_segments_are_escaped() -> None:
     paths: List[bytes] = []
 
