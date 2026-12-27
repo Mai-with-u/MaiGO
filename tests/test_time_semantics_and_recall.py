@@ -218,8 +218,11 @@ def test_query_time_window_handles_non_date_words() -> None:
     assert night is not None and night.day_keys == ("2026-12-09",)
     assert night.slot_keys == ("evening", "late_night")
 
-    for query in ("以前天天直播吗", "然后晚上播了什么", "明日方舟聊过吗"):
+    for query in ("以前天天直播吗", "然后晚上播了什么", "明日方舟聊过吗", "《明天》聊过吗"):
         assert extract_time_window_from_query(query, reference_ms=ref) == (None, query)
+
+    late, _ = extract_time_window_from_query("大前晚播了什么", reference_ms=ref)
+    assert late is not None and late.day_keys == ("2026-12-03",)
 
     # 前面有非日期词语时，后面真正的时间词仍要识别
     mixed, _ = extract_time_window_from_query("明日方舟是昨天聊的吗", reference_ms=ref)
