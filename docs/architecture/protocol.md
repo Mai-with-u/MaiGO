@@ -181,6 +181,8 @@ sequenceDiagram
 
 ## 4. 外部项目接入约定
 
+Python 接入端共用 [`packages/maigo-client/`](../../packages/maigo-client/README.md) 发请求。新增或修改接入端会用到的接口时，同一个改动里更新客户端与 `tests/test_client_package.py`。
+
 ### 4.1 `Amaidesu` 同步模块（`[maigo_sync]`）
 
 在保持 `Amaidesu` 原有四表模型和决策主循环不变的前提下接入：
