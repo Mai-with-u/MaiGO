@@ -31,6 +31,7 @@ from maigo.core.time_anchor import (
     WEEKDAY_CN,
     anchor_relative_time,
     compute_workday_date,
+    find_non_date_spans,
     format_cn_date_label,
     format_cn_date_with_rel,
     format_duration_cn,
@@ -38,6 +39,7 @@ from maigo.core.time_anchor import (
     format_local_datetime,
     format_local_hm,
     relative_day_word,
+    starts_in_spans,
 )
 
 __all__ = [
@@ -252,6 +254,9 @@ _EXACT_RELATIVE_ALIASES: Dict[str, Tuple[int, Optional[Tuple[str, ...]], str, st
     "昨天上午": (-1, ("morning",), "yesterday_morning", "昨天上午"),
     "yesterday_afternoon": (-1, ("afternoon",), "yesterday_afternoon", "昨天下午"),
     "昨天下午": (-1, ("afternoon",), "yesterday_afternoon", "昨天下午"),
+    "大前天": (-3, None, "three_days_ago", "大前天"),
+    "大前晚": (-3, _NIGHT_SLOTS, "three_days_ago_night", "大前天晚上"),
+    "大前天晚上": (-3, _NIGHT_SLOTS, "three_days_ago_night", "大前天晚上"),
     "day_before_yesterday": (-2, None, "day_before_yesterday", "前天"),
     "前天": (-2, None, "day_before_yesterday", "前天"),
     "前日": (-2, None, "day_before_yesterday", "前天"),
@@ -270,6 +275,9 @@ _EXACT_RELATIVE_ALIASES: Dict[str, Tuple[int, Optional[Tuple[str, ...]], str, st
     "tomorrow_night": (1, _NIGHT_SLOTS, "tomorrow_night", "明晚"),
     "明晚": (1, _NIGHT_SLOTS, "tomorrow_night", "明晚"),
     "明天晚上": (1, _NIGHT_SLOTS, "tomorrow_night", "明晚"),
+    "大后天": (3, None, "three_days_later", "大后天"),
+    "大后晚": (3, _NIGHT_SLOTS, "three_days_later_night", "大后天晚上"),
+    "大后天晚上": (3, _NIGHT_SLOTS, "three_days_later_night", "大后天晚上"),
     "day_after_tomorrow": (2, None, "day_after_tomorrow", "后天"),
     "后天": (2, None, "day_after_tomorrow", "后天"),
     "后日": (2, None, "day_after_tomorrow", "后天"),
@@ -446,6 +454,7 @@ def resolve_time_window(
     return None
 
 
+_BOOK_TITLE_RE = re.compile(r"《[^》\n]*》")
 _QUERY_TIME_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(
         r"(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{4}年\d{1,2}月\d{1,2}[日号]?|\d{1,2}月\d{1,2}[日号])"
@@ -460,6 +469,7 @@ _QUERY_TIME_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:上|本|这|下)(?:周|星期)[一二三四五六日天]"),
     re.compile(r"(?:最近|近|未来|接下来|后面)\d{1,2}天"),
     re.compile(
+        r"大前天晚上|大后天晚上|大前天|大后天|大前晚|大后晚|"
         r"昨天晚上|昨天晚间|昨天深夜|昨天上午|昨天早上|昨天下午|"
         r"今天晚上|今天晚间|今天深夜|今天上午|今天早上|今天下午|"
         r"明天晚上|明天上午|明天早上|明天下午|前天晚上|后天晚上|"
@@ -482,9 +492,12 @@ def extract_time_window_from_query(
     text = (query or "").strip()
     if not text:
         return None, ""
+    # “以前天天”“明日方舟”等字面像日期的片段与书名号里的作品名不能当成时间条件，否则会查错日期并把提问切碎；
+    # 引号不跳过：提问里加引号的“昨天”仍可能是真的在问那天
+    non_date_spans = find_non_date_spans(text) + [m.span() for m in _BOOK_TITLE_RE.finditer(text)]
     for pat in _QUERY_TIME_PATTERNS:
-        m = pat.search(text)
-        if not m:
+        m = next((hit for hit in pat.finditer(text) if not starts_in_spans(hit.start(), non_date_spans)), None)
+        if m is None:
             continue
         phrase = m.group(0)
         window = resolve_time_window(

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 WEEKDAY_CN: Tuple[str, ...] = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 SLOT_BASE_LABELS: Dict[str, str] = {
@@ -22,11 +22,33 @@ SLOT_BASE_LABELS: Dict[str, str] = {
     "late_night": "深夜",
 }
 
-# 按成对引号切分文本，仅改写引号外整理正文中的相对时间词，绝不篡改原话引用或切片标题
-_QUOTED_SPAN_RE = re.compile(r"(「[^」\n]*」|『[^』\n]*』|“[^”\n]*”|‘[^’\n]*’|\"[^\"\n]*\")")
+# 按成对引号与书名号切分文本，仅改写其外整理正文中的相对时间词，绝不篡改原话引用、作品名或切片标题
+_QUOTED_SPAN_RE = re.compile(r"(《[^》\n]*》|「[^」\n]*」|『[^』\n]*』|“[^”\n]*”|‘[^’\n]*’|\"[^\"\n]*\")")
 # 前面紧贴绝对日期（如“2026年12月5日昨晚”）时，仅保留时段后缀避免出现“12月5日12月5日晚”叠字
 _PRECEDED_BY_ABS_DATE_RE = re.compile(r"(?:\d{4}年)?\d{1,2}月\d{1,2}[日号]$")
 _DUP_DATE_RE = re.compile(r"((?:\d{4}年)?\d{1,2}月\d{1,2}日)\1")
+
+# 字面上含有「今天/后天/后晚」等字样、实际并非日期的片段。中文没有词界，只能列出常见的跨词拼接与固定名称；
+# 只收基本没有歧义的写法，像“从前天开始”“他说明天请假”这类仍按日期处理
+_NON_DATE_SPAN_RE = re.compile(
+    # 以前|天天、目前|天气、之前|晚上
+    r"[以之目当眼面提先]前[天日晚]|从前天(?=天)|"
+    # 以后|天天、今后|天气、然后|晚上
+    r"[以今之往此然最随]后[天日晚]|"
+    # 雨后|天晴、午后|天气、结束后|晚上
+    r"[日午雨饭课播]后天(?=[气晴])|(?!大)[\u4e00-\u9fff]后晚(?=上)|"
+    # 三天后|天气、两年前|天天
+    r"[\d一二两三四五六七八九十几多](?:天|周|年|个月)[前后][天日晚]|"
+    # 长大后|天天，避免误认成“大后天”
+    r"[长扩放变强]大[前后][天晚]|"
+    # 如今|天气、当今|天下；“如今天下午”仍是日期
+    r"[如现古]今[天日](?![上下中]午|早上|晚上)|如今晚(?=上)|当今天(?=下(?!午))|"
+    # 证明|天气、光明|日报
+    r"[聪证文光透清黎声]明[天日]|"
+    # 固定名称与非日期用法
+    r"今日(?:头条|说法|份)|明日(?:方舟|之后|香|之星)|昨日(?:重现|青空|之歌)|明天会更好|"
+    r"先天后天|后天(?:性|免疫|形成|养成|培养|习得)"
+)
 
 _REL_TOKEN_SPEC: Tuple[Tuple[str, int, str], ...] = (
     ("今天凌晨", 0, "凌晨"),
@@ -71,6 +93,8 @@ _REL_TOKEN_SPEC: Tuple[Tuple[str, int, str], ...] = (
     ("昨夜", -1, "晚"),
     ("昨天", -1, ""),
     ("昨日", -1, ""),
+    ("大前天", -3, ""),
+    ("大前晚", -3, "晚"),
     ("前天早上", -2, "早上"),
     ("前天上午", -2, "上午"),
     ("前天中午", -2, "中午"),
@@ -95,6 +119,8 @@ _REL_TOKEN_SPEC: Tuple[Tuple[str, int, str], ...] = (
     ("明晚", 1, "晚"),
     ("明天", 1, ""),
     ("明日", 1, ""),
+    ("大后天", 3, ""),
+    ("大后晚", 3, "晚"),
     ("后天早上", 2, "早上"),
     ("后天上午", 2, "上午"),
     ("后天中午", 2, "中午"),
@@ -109,6 +135,16 @@ _REL_TOKEN_MAP: Dict[str, Tuple[int, str]] = {tok: (delta, suffix) for tok, delt
 _REL_TOKEN_RE = re.compile(
     "|".join(re.escape(tok) for tok, _, _ in sorted(_REL_TOKEN_SPEC, key=lambda x: len(x[0]), reverse=True))
 )
+
+
+def find_non_date_spans(text: str) -> List[Tuple[int, int]]:
+    """找出字面像相对日期、实际不是日期的片段区间，供存储侧换算与查询侧解析共同跳过。"""
+    return [m.span() for m in _NON_DATE_SPAN_RE.finditer(text or "")]
+
+
+def starts_in_spans(pos: int, spans: Sequence[Tuple[int, int]]) -> bool:
+    """判断某个时间词的起始位置是否落在给定的非日期片段内。"""
+    return any(start <= pos < end for start, end in spans)
 
 
 def parse_day_key(day_key: str) -> Optional[date]:
@@ -244,7 +280,7 @@ def anchor_relative_time(
 
     触发条件：日内整理写回 ``daily_chronicles``、``life_arcs``、``persona_anchors``、``topic_seeds``
     及跨日汇总前统一调用，防止相对词跨天后发生语义漂移。
-    执行顺序：按成对引号切分 -> 仅替换非引号段中的相对时间词 -> 去重相邻重复日期前缀。
+    执行顺序：按成对引号与书名号切分 -> 仅替换其外的相对时间词，跳过“以后天天”等非日期片段 -> 去重相邻重复日期前缀。
     """
     raw = str(text or "")
     if not raw.strip():
@@ -262,9 +298,12 @@ def anchor_relative_time(
     def _replace_segment(seg: str) -> str:
         if not seg:
             return seg
+        non_date_spans = find_non_date_spans(seg)
 
         def _sub(match: re.Match[str]) -> str:
             token = match.group(0)
+            if starts_in_spans(match.start(), non_date_spans):
+                return token
             delta, suffix = _REL_TOKEN_MAP[token]
             if _PRECEDED_BY_ABS_DATE_RE.search(seg[: match.start()]):
                 return suffix
