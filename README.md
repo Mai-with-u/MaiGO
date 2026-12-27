@@ -291,6 +291,8 @@ uv run pytest       # 运行测试
 uv run ruff check   # 代码检查
 ```
 
+有一项测试会检查 Web UI 的构建产物，运行全部测试前需要先构建 Web UI，命令见[快速开始](#快速开始)。
+
 ## 文档
 
 - [术语表](CONTEXT.md)：代码、文档和 Web UI 中的名词及避用别名。
