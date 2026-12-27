@@ -45,6 +45,16 @@ _PROMISE_KEYWORDS = (
     "补发",
     "发动态",
 )
+_CLAUSE_RE = re.compile(r"[^，,。！!？?；;~～…\n]+[？?]?")
+# 字面含否定字、实际不否定约定的常见说法，判断前先去掉，避免“没问题答应你”被当成拒绝
+_BENIGN_NEGATION_RE = re.compile(r"没问题|没事|不得不|忍不住|禁不住|不小心|不好意思|不客气|不过|(?:没|不会|不)忘记?")
+# 约定词前几个字内出现否定、拒绝或反问，说明并没有答应
+_PROMISE_DENIED_BEFORE_RE = re.compile(
+    r"(?:不|没|别|甭|未|拒绝|休想|凭什么|怎么|哪有|谁|什么时候|啥时候).{0,6}$"
+)
+_PROMISE_DENIED_AFTER_RE = re.compile(r"^(?:不了|不下|个?[鬼屁]|.{0,3}(?:(?<!不)取消|不播|没了|停播))")
+# “你答应过我”说的是对方；中间出现“我”或“的”时主语已经换了，不算
+_PROMISE_BY_LISTENER_RE = re.compile(r"(?<![跟和与给帮陪为对向替])[你您]们?[^我的]{0,6}$")
 _STANCE_KEYWORDS = ("喜欢", "讨厌", "最爱", "不吃", "超爱", "觉得", "看好", "坚持")
 _MOOD_RULES: Tuple[Tuple[Tuple[str, ...], str], ...] = (
     (("累", "困", "折腾", "翻车", "加班"), "略累但有劲"),
@@ -631,6 +641,39 @@ def build_rule_draft(
     )
 
 
+def _states_own_promise(text: str) -> bool:
+    """判断一段话是否真的在许下约定，排除拒绝、否认、提问和“你答应过我”这类说法。
+
+    处理顺序：按标点切成小句 -> 跳过问句 -> 逐个约定词检查前后文，任一处站得住就算。
+    设计原因：规则只看字面，拿不准时宁可漏记，也不能让主播惦记一件没答应过的事。
+    """
+    for match in _CLAUSE_RE.finditer(text):
+        clause = _BENIGN_NEGATION_RE.sub("", match.group(0)).strip()
+        if clause.endswith(("？", "?", "吗")):
+            continue
+        for keyword in _PROMISE_KEYWORDS:
+            for hit in re.finditer(re.escape(keyword), clause):
+                before, after = clause[: hit.start()], clause[hit.end() :]
+                if _PROMISE_DENIED_BEFORE_RE.search(before) or _PROMISE_DENIED_AFTER_RE.search(after):
+                    continue
+                if keyword == "答应" and _PROMISE_BY_LISTENER_RE.search(before):
+                    continue
+                return True
+    return False
+
+
+def _is_rule_promise(ev: ExperienceEventRow) -> bool:
+    """判断本人发言是否应按关键词记为约定；原话里有约定词时以原话为准，否则才看摘要。"""
+    verbatim = ev.verbatim.strip()
+    if ev.kind != "speech" or not verbatim:
+        return False
+    source = verbatim if any(kw in verbatim for kw in _PROMISE_KEYWORDS) else ev.summary
+    if ev.metadata.get("promise_content"):
+        # 接入端已经写明约定内容，不再猜语气
+        return any(kw in source for kw in _PROMISE_KEYWORDS)
+    return _states_own_promise(source)
+
+
 def _extract_rule_anchors(ev: ExperienceEventRow, out: List[AnchorCandidate]) -> None:
     """从单条 ``self`` 事件提取约定或观点候选。"""
     meta = ev.metadata
@@ -656,7 +699,7 @@ def _extract_rule_anchors(ev: ExperienceEventRow, out: List[AnchorCandidate]) ->
         return
 
     text = f"{ev.summary} {ev.verbatim}".strip()
-    if ev.kind == "speech" and ev.verbatim.strip() and any(kw in text for kw in _PROMISE_KEYWORDS):
+    if _is_rule_promise(ev):
         content = str(meta.get("promise_content") or ev.summary or ev.verbatim).strip()[:100]
         out.append(
             AnchorCandidate(
