@@ -530,9 +530,10 @@ async def test_v2_life_arcs_mood_wake_hint_stance_evolution_and_stale_promises(t
 
     ctx_afternoon = await projector.build_context(branch_id="amaidesu", target_visibility="public")
     brief = ctx_afternoon.stable_brief or ""
-    # 持续主线、昨晚熬夜上午补觉留白、情绪标注、未完事项、更新后的新观点全在稳定背景
+    # 深夜有记录也不能推断次日上午在做什么，其他已封存内容仍然可见。
     assert "【近期一直在忙的主线】" in brief and "咖啡手冲研究" in brief
-    assert "11月23日深夜收工较晚，11月24日上午一直在补觉休息" in brief
+    assert "11月24日（今天）上午暂无可见记录" in brief
+    assert "收工较晚" not in brief and "补觉" not in brief
     assert "状态：惬意" in brief and "待续：下次试试冷萃配方" in brief
     assert "最近其实挺喜欢冰美式" in brief
     assert "以前嫌冰美式太苦" not in brief
@@ -545,6 +546,50 @@ async def test_v2_life_arcs_mood_wake_hint_stance_evolution_and_stale_promises(t
     )
     assert ctx_same_slot.stable_unchanged is True and ctx_same_slot.brief_etag == ctx_afternoon.brief_etag
     await db.close()
+
+
+async def test_morning_hint_only_depends_on_visible_history() -> None:
+    """按场合检查上午是否有记录，覆盖空库、开关、历史、私聊隔离与补录。"""
+    clock = MutableClock(_ms(2026, 11, 24, 15))
+    db = MaiGODatabase(":memory:", clock_ms=clock)
+    identity = IdentityService(db, clock_ms=clock)
+    repo = DailyChronicleRepo(clock_ms=clock)
+    retrieval = HybridRecallService(db, identity=identity, clock_ms=clock)
+
+    async def brief(scope: str, enabled: bool = True) -> str:
+        view = ViewProjector(db, identity=identity, retrieval=retrieval, clock_ms=clock, wake_hint_enabled=enabled)
+        ctx = await view.build_context(branch_id="amaidesu", target_visibility=scope)
+        return ctx.stable_brief or ""
+
+    async def record(day: str, visible: bool) -> None:
+        text = "上午在读书"
+        await db.run(lambda c: repo.upsert_slot(
+            c, day_key=day, slot_key="morning", status="sealed", body=text,
+            public_body=text if visible else "", group_body=text if visible else "", source_event_ids=[],
+        ))
+
+    hint = "上午暂无可见记录"
+    try:
+        empty = await brief("public")
+        assert hint not in empty
+        await record("2026-11-23", False)
+        assert await brief("public") == empty
+        assert hint in await brief("private")
+        await record("2026-11-23", True)
+        clock.set(_ms(2026, 11, 24, 10))
+        assert hint not in await brief("public")
+        clock.set(_ms(2026, 11, 24, 15))
+        public = await brief("public")
+        assert hint in public and "摸鱼" not in public
+        assert hint not in await brief("public", enabled=False)
+        await record("2026-11-24", False)
+        assert await brief("public") == public
+        assert hint in await brief("group")
+        assert hint not in await brief("private")
+        await record("2026-11-24", True)
+        assert hint not in await brief("public")
+    finally:
+        await db.close()
 
 
 async def test_humanize_hash_arc_title_and_first_person_live_recap(tmp_path) -> None:

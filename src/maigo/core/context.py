@@ -572,7 +572,7 @@ class ViewProjector:
         all_today: Sequence[DailyChronicleRow],
         target_visibility: str,
     ) -> str:
-        """若今日已有其它生活记录但上午完全空白且已过中午，结合前一日深夜是否收工较晚补充绝对日期留白。"""
+        """下午起只提示当前场合缺少上午记录，不根据记录空白或前一晚的活动推测作息。"""
         if not self._wake_hint_enabled or slot_rank(current_slot) < slot_rank("afternoon"):
             return ""
         has_morning = any(
@@ -580,22 +580,15 @@ class ViewProjector:
         )
         if has_morning:
             return ""
-        has_any_history = bool(all_today)
-        prev_days = [d for d in self._chronicle.list_recent_days(conn, limit_days=3) if d < current_day]
-        late_yesterday = False
-        late_day_label = ""
-        if prev_days:
-            has_any_history = True
-            late_row = self._chronicle.get_slot(conn, day_key=prev_days[0], slot_key="late_night")
-            if late_row is not None and bool(_chronicle_body_for_visibility(late_row, target_visibility)):
-                late_yesterday = True
-                late_day_label = format_cn_date_label(prev_days[0])
-        if not has_any_history:
+        # 空库不补提示。仅有私聊纪要时，公开和群聊背景也应保持原样。
+        has_today = any(
+            row.status == "sealed" and _chronicle_body_for_visibility(row, target_visibility) for row in all_today
+        )
+        if not has_today and not self._chronicle.has_visible_history(
+            conn, before_day=current_day, target_visibility=target_visibility
+        ):
             return ""
-        cur_cn = format_cn_date_label(current_day)
-        if late_yesterday:
-            return f"{late_day_label}深夜收工较晚，{cur_cn}上午一直在补觉休息"
-        return f"{cur_cn}上午宅家摸鱼休息，没有在外头冒泡"
+        return "上午暂无可见记录"
 
     def _render_stable_brief(
         self,
@@ -646,7 +639,7 @@ class ViewProjector:
 
         chronicle_lines: List[str] = []
         if wake_hint:
-            chronicle_lines.append(f"- {cur_cn}（今天）上午：{wake_hint}")
+            chronicle_lines.append(f"- {cur_cn}（今天）{wake_hint}")
         for ep_day, ep in recent_episodes:
             span = format_episode_time_span(
                 ep.started_at_ms,

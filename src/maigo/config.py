@@ -30,7 +30,7 @@ class SynthesizerConfig(BaseModel):
     timeout_ms: int = Field(default=15_000, ge=1_000, description="外部整理模型接口单次请求超时（毫秒）")
     stale_promise_days: int = Field(default=30, ge=1, description="未兑现约定超过该天数自动降权为 stale")
     persona_name: str = Field(default="麦麦", min_length=1, description="第一人称日内整理使用的主播称呼")
-    wake_hint_enabled: bool = Field(default=True, description="当日上午无记录时是否生成固定作息留白提示")
+    wake_hint_enabled: bool = Field(default=True, description="下午起是否提示当日上午暂无可见记录")
 
 
 class EmbeddingConfig(BaseModel):

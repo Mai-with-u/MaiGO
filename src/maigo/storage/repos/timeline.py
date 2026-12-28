@@ -145,6 +145,16 @@ class DailyChronicleRepo:
         ).fetchall()
         return [_row_to_chronicle(row) for row in rows]
 
+    def has_visible_history(self, conn: sqlite3.Connection, *, before_day: str, target_visibility: str) -> bool:
+        """按当前场合查找更早的可见纪要，避免只有私聊记录的日期触发公开提示。"""
+        # 只从固定列名中选择，按作息日倒序找到一条即停止，不读取私聊原文。
+        column = {"group": "group_body", "private": "body"}.get(target_visibility, "public_body")
+        return conn.execute(
+            f"SELECT 1 FROM daily_chronicles WHERE day_key < ? AND status = 'sealed' "
+            f"AND trim({column}) <> '' ORDER BY day_key DESC LIMIT 1",
+            (before_day,),
+        ).fetchone() is not None
+
     def list_recent_days(self, conn: sqlite3.Connection, *, limit_days: int = 7) -> List[str]:
         """列出最近有纪要的作息日键值（新到旧）。"""
         rows = conn.execute(
