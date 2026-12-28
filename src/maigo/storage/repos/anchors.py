@@ -152,30 +152,25 @@ class PersonaAnchorRepo:
         content: str,
         statuses: Optional[Sequence[str]] = None,
         min_score: float = 0.65,
+        visibilities: Optional[Sequence[str]] = None,
     ) -> Optional[PersonaAnchorRow]:
         """在指定状态的同类条目中查找高度相似项，防止同一约定因措辞微调重复堆积。"""
-        exact = self.find_by_content(conn, anchor_type=anchor_type, content=content, statuses=statuses)
-        if exact is not None:
-            return exact
-        target_statuses = tuple(statuses) if statuses else ("active", "open")
-        placeholders = ",".join("?" for _ in target_statuses)
-        rows = conn.execute(
-            f"""
-            SELECT * FROM persona_anchors
-            WHERE anchor_type = ? AND status IN ({placeholders})
-            ORDER BY updated_at_ms DESC, id DESC
-            LIMIT 50
-            """,
-            (anchor_type, *target_statuses),
-        ).fetchall()
-        best_row: Optional[sqlite3.Row] = None
+        # 约定照常全局精确查重。观点由整理器先查过原文，再限定范围，避免私聊占用公开候选名额。
+        if visibilities is None:
+            exact = self.find_by_content(conn, anchor_type=anchor_type, content=content, statuses=statuses)
+            if exact is not None:
+                return exact
+        rows = self.list_anchors(
+            conn, anchor_type=anchor_type, statuses=statuses or ("active", "open"), visibilities=visibilities, limit=50
+        )
+        best_row: Optional[PersonaAnchorRow] = None
         best_score = 0.0
         for row in rows:
-            score = _anchor_similarity(content, str(row["content"]))
+            score = _anchor_similarity(content, row.content)
             if score >= min_score and score > best_score:
                 best_score = score
                 best_row = row
-        return _row_to_anchor(best_row) if best_row is not None else None
+        return best_row
 
     def find_by_source_event(
         self,

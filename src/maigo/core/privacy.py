@@ -51,6 +51,20 @@ def allowed_visibilities(target_visibility: str) -> Tuple[str, ...]:
     return ("public", "group")
 
 
+def can_supersede(new_visibility: str, old_visibility: str) -> bool:
+    """判断新条目的可见范围能不能让旧条目退场（取代或作废）。
+
+    旧条目一退场，所有场合都看不到它；新条目却只出现在自己可见的场合。所以要求旧条目能出现的
+    每一种场合，新条目也都能出现——实际拦下的是“私聊改口顶掉公开或群聊说过的话”：放行的话，
+    公开场合会凭空少掉一条立场，等于泄露她私下变了主意。
+    """
+    return all(
+        normalize_visibility(new_visibility, default="private") in allowed_visibilities(target)
+        for target in VALID_VISIBILITIES
+        if normalize_visibility(old_visibility, default="private") in allowed_visibilities(target)
+    )
+
+
 def sanitize_for_model(text: str, known_external_ids: Sequence[str] = ()) -> str:
     """剥离面向模型文本中的原始平台账号、群号与 UUID。
 

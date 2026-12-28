@@ -35,7 +35,7 @@ from maigo.core.interactions import (
 )
 from maigo.core.interests import InterestEngine, infer_sentiment_from_text
 from maigo.core.models import DailyChronicleRow, ExperienceEventRow, TopicSeedRow
-from maigo.core.privacy import allowed_visibilities, sanitize_for_model
+from maigo.core.privacy import allowed_visibilities, can_supersede, sanitize_for_model
 from maigo.core.time_anchor import anchor_relative_time
 from maigo.runtime import ClockMs, get_logger, now_ms
 from maigo.storage.db import MaiGODatabase
@@ -749,7 +749,7 @@ class ChronicleSynthesizer:
         created = 0
         updated = 0
         blocked = 0
-        seen_keys: Set[Tuple[str, str]] = set()
+        seen_keys: Set[Tuple[str, str, str]] = set()
         index_items: List[Tuple[str, int, str]] = []
 
         for cand in candidates:
@@ -771,11 +771,13 @@ class ChronicleSynthesizer:
             clean_content = anchor_relative_time(
                 sanitize_for_model(cand.content, known_external_ids), anchor_day=src_day
             ).strip()
-            if not clean_content or (cand.anchor_type, clean_content) in seen_keys:
-                continue
-            seen_keys.add((cand.anchor_type, clean_content))
-
             resolved_type = cand.anchor_type if cand.anchor_type in ("stance", "promise") else "stance"
+            # 同一时段会重读旧发言。私聊不能占掉后来公开表态的出处，约定仍跨端去重。
+            key = (resolved_type, clean_content, src.visibility if resolved_type == "stance" else "")
+            if not clean_content or key in seen_keys:
+                continue
+            seen_keys.add(key)
+
             if is_chat_window_dump(clean_content):
                 blocked += 1
                 logger.info(
@@ -803,27 +805,43 @@ class ChronicleSynthesizer:
                     updated += 1
                 continue
 
-            if cand.supersedes_id is not None:
-                existing = self._anchors.find_by_content(
-                    conn, anchor_type=resolved_type, content=clean_content
-                )
-            elif resolved_type == "promise":
+            if resolved_type == "promise" and cand.supersedes_id is None:
                 existing = self._anchors.find_similar(
                     conn, anchor_type=resolved_type, content=clean_content
                 )
             else:
-                # 观点除字面精确去重外，补充同极性高度相似查重，避免同日群聊同意思连铸多条“反对瞎起外号”
+                # 跨可见范围接替、收回观点都要求正文一致，不能根据字面相似度改变旧记录的状态。
                 existing = self._anchors.find_by_content(
                     conn, anchor_type=resolved_type, content=clean_content
                 )
-                if existing is None:
+                if existing is None and cand.supersedes_id is None and cand.status not in ("closed", "void"):
+                    # 相似判断只用于同一可见范围内的重复表态，不把“喜欢热拿铁”当成对“喜欢冰拿铁”的改口。
                     sim_cand = self._anchors.find_similar(
-                        conn, anchor_type=resolved_type, content=clean_content, min_score=0.56
+                        conn, anchor_type=resolved_type, content=clean_content, min_score=0.56,
+                        visibilities=("private",) if src.visibility == "private" else allowed_visibilities("public"),
                     )
                     if sim_cand is not None and not _has_opposite_stance_polarity(clean_content, sim_cand.content):
                         existing = sim_cand
+            # 私下先改了口、后来又公开说了同一观点：那条私聊条目公开场合看不到，不能当成“已经记过”而跳过，
+            # 否则公开改口永远不生效。照常新建可见范围更广的条目，并在下面让它接替私聊条目，免得两条并存
+            narrower_id: Optional[int] = None
+            if (
+                existing is not None
+                and resolved_type == "stance"
+                and cand.status not in ("closed", "void")
+                and not can_supersede(existing.visibility, src.visibility)
+            ):
+                narrower_id = existing.id
+                existing = None
             if existing is not None:
                 if cand.status in ("closed", "void") and existing.status != cand.status:
+                    # 私聊里收回公开说过的观点：公开场合仍按旧立场，直到她公开改口。约定不受此限，任一端兑现即全局关闭
+                    if resolved_type == "stance" and not can_supersede(src.visibility, existing.visibility):
+                        logger.info(
+                            f"保留公开观点，不因私聊收回而作废: event_id={src.id} anchor_id={existing.id} "
+                            f"可见范围 {src.visibility} -> {existing.visibility}"
+                        )
+                        continue
                     self._anchors.update(conn, existing.id, status=cand.status, note=cand.note or existing.note)
                     updated += 1
                 continue
@@ -868,9 +886,18 @@ class ChronicleSynthesizer:
             created += 1
             index_items.append(("anchor", created_row.id, clean_content))
 
-            if cand.supersedes_id is not None and resolved_type == "stance":
-                old_row = self._anchors.get_by_id(conn, cand.supersedes_id)
-                if old_row is not None and old_row.anchor_type == "stance" and old_row.status == "active":
+            if resolved_type == "stance":
+                for old_id in dict.fromkeys((cand.supersedes_id, narrower_id)):
+                    old_row = self._anchors.get_by_id(conn, old_id) if old_id is not None else None
+                    if old_row is None or old_row.anchor_type != "stance" or old_row.status != "active":
+                        continue
+                    # 私聊里改口不取代公开或群聊说过的观点：两条都留着，私聊场合两条都看得到，公开场合仍是旧立场
+                    if not can_supersede(created_row.visibility, old_row.visibility):
+                        logger.info(
+                            f"保留旧观点，不被可见范围更窄的新观点取代: old_id={old_row.id} new_id={created_row.id} "
+                            f"可见范围 {old_row.visibility} -> {created_row.visibility}"
+                        )
+                        continue
                     self._anchors.supersede(conn, old_row.id, created_row.id)
                     updated += 1
         return created, updated, blocked, index_items

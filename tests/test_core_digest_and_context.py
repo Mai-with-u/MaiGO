@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Sequence
 
 import httpx
@@ -27,7 +28,7 @@ from maigo.core.digest_rules import (
     normalize_yesterday_carry_text,
 )
 from maigo.core.models import DailyChronicleRow
-from maigo.core.privacy import sanitize_for_model
+from maigo.core.privacy import can_supersede, sanitize_for_model
 from maigo.storage import ActorRef, ExperienceEventRow, NewExperienceEvent, MaiGODatabase
 from maigo.storage.repos import DailyChronicleRepo, ExperienceEventRepo, LifeArcRepo, PersonaAnchorRepo, TopicSeedRepo
 
@@ -1414,4 +1415,103 @@ async def test_chat_branch_isolates_person_promises_and_slims_stable_brief(tmp_p
     assert "【跨端还惦记的约定】" in (live_view.stable_brief or "")
     assert len(live_view.open_promises) == 3
 
+    await db.close()
+
+
+def test_can_supersede_only_blocks_private_over_shared() -> None:
+    """公开与群聊条目在相同场合下发，可以互相取代；只有私聊条目顶不掉它们。"""
+    blocked = {
+        (new, old)
+        for new in ("public", "group", "private")
+        for old in ("public", "group", "private")
+        if not can_supersede(new, old)
+    }
+    assert blocked == {("private", "public"), ("private", "group")}
+
+
+class _ScriptedStanceLLM:
+    """按脚本逐次给出观点候选的假整理器。"""
+
+    def __init__(self) -> None:
+        self.anchors: list[AnchorCandidate] = []
+
+    async def summarize_slot(
+        self, *, day_key: str, slot_key: str, events: Sequence[ExperienceEventRow], **_: object
+    ) -> SlotSynthesisDraft:
+        del day_key, slot_key
+        # 同一时段会先只带公开事件请求一次、再带上私聊事件请求一次：看不到出处那句话时不给候选
+        anchors = [a for a in self.anchors if any(ev.id == a.source_event_id for ev in events)]
+        return SlotSynthesisDraft(body="吃饭闲聊", public_body="吃饭闲聊", group_body="吃饭闲聊", anchors=anchors)
+
+
+async def test_private_change_of_mind_keeps_public_stance_until_said_publicly(tmp_path: Path) -> None:
+    """私聊改口或收回时公开场合沿用旧立场且稳定背景不变，公开改口后才换成新立场。"""
+    clock = MutableClock(_ms(2026, 11, 24, 9, 0))
+    db = MaiGODatabase(tmp_path / "stance_scope.sqlite3", clock_ms=clock)
+    await db.initialize()
+    identity = IdentityService(db, clock_ms=clock)
+    event_repo = ExperienceEventRepo(clock_ms=clock)
+    anchor_repo = PersonaAnchorRepo(clock_ms=clock)
+    llm = _ScriptedStanceLLM()
+    synth = ChronicleSynthesizer(
+        db, identity=identity, config=SynthesizerConfig(auto_background=False), clock_ms=clock, llm_client=llm
+    )
+
+    async def say(key: str, text: str, visibility: str, **cand: object) -> None:
+        """本人说一句话并立即整理成一条观点候选。"""
+        event = NewExperienceEvent(
+            idempotency_key=key,
+            branch_id="maibot",
+            occurred_at_ms=clock(),
+            kind="speech",
+            actor_role="self",
+            visibility=visibility,
+            summary=text,
+            verbatim=text,
+        )
+        result = await db.run(lambda c: event_repo.ingest_batch(c, [event]))
+        llm.anchors = [
+            AnchorCandidate(anchor_type="stance", content=text, source_event_id=result.inserted_ids[0], **cand)
+        ]
+        await synth.synthesize_pending(force_seal=True)
+
+    async def stances(*visibilities: str) -> list[str]:
+        rows = await db.run(
+            lambda c: anchor_repo.list_anchors(
+                c, anchor_type="stance", statuses=["active"], visibilities=visibilities
+            )
+        )
+        return sorted(row.content for row in rows)
+
+    async def public_brief() -> str:
+        # 每次新建投影器，绕开进程内缓存，看到的就是库里此刻的内容
+        recall = HybridRecallService(db, identity=identity, clock_ms=clock)
+        projector = ViewProjector(db, identity=identity, clock_ms=clock, retrieval=recall)
+        ctx = await projector.build_context(branch_id="amaidesu", target_visibility="public")
+        return ctx.stable_brief or ""
+
+    await say("pub-1", "我不吃香菜", "public")
+    old = await db.run(lambda c: anchor_repo.find_by_content(c, anchor_type="stance", content="我不吃香菜"))
+    assert old is not None and "我不吃香菜" in await public_brief()
+
+    # 私聊改口：两条并存，公开场合只看得到旧立场
+    clock.set(clock() + 60_000)
+    await say("pri-1", "香菜拌牛肉真香", "private", supersedes_id=old.id)
+    assert await stances("public", "group") == ["我不吃香菜"]
+    assert await stances("private") == ["香菜拌牛肉真香"]
+    brief = await public_brief()
+    assert "我不吃香菜" in brief and "香菜拌牛肉真香" not in brief
+
+    # 私聊收回：公开观点不作废
+    clock.set(clock() + 60_000)
+    await say("pri-2", "我不吃香菜", "private", status="void")
+    assert await stances("public", "group") == ["我不吃香菜"]
+
+    # 公开说出与私聊相同的新观点：旧立场退场，私聊那条也被接替，不留重复
+    clock.set(clock() + 60_000)
+    await say("pub-2", "香菜拌牛肉真香", "public", supersedes_id=old.id)
+    assert await stances("public", "group", "private") == ["香菜拌牛肉真香"]
+    assert await stances("public") == ["香菜拌牛肉真香"]
+    brief = await public_brief()
+    assert "香菜拌牛肉真香" in brief and "我不吃香菜" not in brief
     await db.close()
