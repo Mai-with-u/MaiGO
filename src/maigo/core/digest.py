@@ -749,7 +749,7 @@ class ChronicleSynthesizer:
         created = 0
         updated = 0
         blocked = 0
-        seen_keys: Set[Tuple[str, str]] = set()
+        seen_keys: Set[Tuple[str, str, str]] = set()
         index_items: List[Tuple[str, int, str]] = []
 
         for cand in candidates:
@@ -771,11 +771,13 @@ class ChronicleSynthesizer:
             clean_content = anchor_relative_time(
                 sanitize_for_model(cand.content, known_external_ids), anchor_day=src_day
             ).strip()
-            if not clean_content or (cand.anchor_type, clean_content) in seen_keys:
-                continue
-            seen_keys.add((cand.anchor_type, clean_content))
-
             resolved_type = cand.anchor_type if cand.anchor_type in ("stance", "promise") else "stance"
+            # 同一时段会重读旧发言。私聊不能占掉后来公开表态的出处，约定仍跨端去重。
+            key = (resolved_type, clean_content, src.visibility if resolved_type == "stance" else "")
+            if not clean_content or key in seen_keys:
+                continue
+            seen_keys.add(key)
+
             if is_chat_window_dump(clean_content):
                 blocked += 1
                 logger.info(
@@ -803,22 +805,20 @@ class ChronicleSynthesizer:
                     updated += 1
                 continue
 
-            if cand.supersedes_id is not None:
-                existing = self._anchors.find_by_content(
-                    conn, anchor_type=resolved_type, content=clean_content
-                )
-            elif resolved_type == "promise":
+            if resolved_type == "promise" and cand.supersedes_id is None:
                 existing = self._anchors.find_similar(
                     conn, anchor_type=resolved_type, content=clean_content
                 )
             else:
-                # 观点除字面精确去重外，补充同极性高度相似查重，避免同日群聊同意思连铸多条“反对瞎起外号”
+                # 跨可见范围接替、收回观点都要求正文一致，不能根据字面相似度改变旧记录的状态。
                 existing = self._anchors.find_by_content(
                     conn, anchor_type=resolved_type, content=clean_content
                 )
-                if existing is None:
+                if existing is None and cand.supersedes_id is None and cand.status not in ("closed", "void"):
+                    # 相似判断只用于同一可见范围内的重复表态，不把“喜欢热拿铁”当成对“喜欢冰拿铁”的改口。
                     sim_cand = self._anchors.find_similar(
-                        conn, anchor_type=resolved_type, content=clean_content, min_score=0.56
+                        conn, anchor_type=resolved_type, content=clean_content, min_score=0.56,
+                        visibilities=("private",) if src.visibility == "private" else allowed_visibilities("public"),
                     )
                     if sim_cand is not None and not _has_opposite_stance_polarity(clean_content, sim_cand.content):
                         existing = sim_cand

@@ -241,3 +241,41 @@ async def test_failed_request_falls_back_to_rule_draft(env: DigestEnv, fail_on_c
     assert slot.draft_source == "rule"
     assert _PRIVATE_TEXT in slot.body
     assert _PRIVATE_TEXT not in f"{slot.public_body}{slot.group_body}{slot.mood_tag}{slot.unfinished_thread}"
+
+
+@pytest.mark.parametrize("shared", ["public", "group"])
+@pytest.mark.parametrize("separate", [False, True])
+@pytest.mark.parametrize("same", [False, True])
+async def test_rule_stance_repeated_across_scopes(shared: str, separate: bool, same: bool) -> None:
+    """同一时段内先私聊后公开，原话相同才接替；相近但能并存的偏好各自保留。"""
+    def clock() -> int:
+        return _NOW_MS
+
+    db = MaiGODatabase(":memory:", clock_ms=clock)
+    repo = ExperienceEventRepo(clock_ms=clock)
+    anchors = PersonaAnchorRepo(clock_ms=clock)
+    synth = ChronicleSynthesizer(
+        db, identity=IdentityService(db, clock_ms=clock), config=SynthesizerConfig(auto_background=False), clock_ms=clock
+    )
+    first = "我喜欢喝冰拿铁"
+    second = first if same else "我喜欢喝热拿铁"
+    try:
+        for i, (scope, text) in enumerate([("private", first), (shared, second)]):
+            event = NewExperienceEvent(
+                idempotency_key=f"stance-{i}", branch_id="maibot", occurred_at_ms=clock() - 2 + i,
+                kind="speech", actor_role="self", visibility=scope, summary=text, verbatim=text,
+            )
+            result = await db.run(lambda c, ev=event: repo.ingest_batch(c, [ev]))
+            if separate or i == 1:
+                await synth.synthesize_pending(force_seal=True)
+
+        rows = await db.run(lambda c: anchors.list_anchors(c, anchor_type="stance"))
+        assert len(rows) == 2
+        visible, private = rows
+        assert (visible.visibility, visible.content, visible.status) == (shared, second, "active")
+        assert visible.source_event_id == result.inserted_ids[0]
+        assert (private.visibility, private.content) == ("private", first)
+        assert private.status == ("superseded" if same else "active")
+        assert private.superseded_by_id == (visible.id if same else None)
+    finally:
+        await db.close()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Sequence
 
 import httpx
@@ -1398,7 +1399,7 @@ class _ScriptedStanceLLM:
         return SlotSynthesisDraft(body="吃饭闲聊", public_body="吃饭闲聊", group_body="吃饭闲聊", anchors=anchors)
 
 
-async def test_private_change_of_mind_keeps_public_stance_until_said_publicly(tmp_path) -> None:
+async def test_private_change_of_mind_keeps_public_stance_until_said_publicly(tmp_path: Path) -> None:
     """私聊改口或收回时公开场合沿用旧立场且稳定背景不变，公开改口后才换成新立场。"""
     clock = MutableClock(_ms(2026, 11, 24, 9, 0))
     db = MaiGODatabase(tmp_path / "stance_scope.sqlite3", clock_ms=clock)
