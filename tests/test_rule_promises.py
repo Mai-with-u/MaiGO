@@ -16,9 +16,12 @@ from maigo.storage.repos import ExperienceEventRepo, PersonaAnchorRepo
 _NOW_MS = 1_796_529_600_000
 
 
-async def _open_promises(tmp_path: Path, *, verbatim: str, summary: str) -> list[str]:
+async def _open_promises(tmp_path: Path, *, verbatim: str, summary: str, explicit: str = "") -> list[str]:
     """写入一条本人发言，跑一轮规则整理，返回入账的待兑现约定。"""
-    db = MaiGODatabase(tmp_path / "promise.sqlite3", clock_ms=lambda: _NOW_MS)
+    def clock() -> int:
+        return _NOW_MS
+
+    db = MaiGODatabase(tmp_path / "promise.sqlite3", clock_ms=clock)
     await db.initialize()
     event = NewExperienceEvent(
         idempotency_key="promise-1",
@@ -29,17 +32,22 @@ async def _open_promises(tmp_path: Path, *, verbatim: str, summary: str) -> list
         visibility="group",
         summary=summary,
         verbatim=verbatim,
+        metadata={"promise_content": explicit} if explicit else {},
     )
-    await db.run(lambda c: ExperienceEventRepo().ingest_batch(c, [event]))
     synth = ChronicleSynthesizer(
         db,
-        identity=IdentityService(db, clock_ms=lambda: _NOW_MS),
+        identity=IdentityService(db, clock_ms=clock),
         config=SynthesizerConfig(auto_background=False),
-        clock_ms=lambda: _NOW_MS,
+        clock_ms=clock,
     )
-    await synth.synthesize_pending()
-    rows = await db.run(lambda c: PersonaAnchorRepo().list_anchors(c, anchor_type="promise", statuses=["open"]))
-    return [row.content for row in rows]
+    try:
+        await db.run(lambda c: ExperienceEventRepo(clock_ms=clock).ingest_batch(c, [event]))
+        await synth.synthesize_pending()
+        repo = PersonaAnchorRepo(clock_ms=clock)
+        rows = await db.run(lambda c: repo.list_anchors(c, anchor_type="promise", statuses=["open"]))
+        return [row.content for row in rows]
+    finally:
+        await db.close()
 
 
 @pytest.mark.parametrize(
@@ -54,6 +62,16 @@ async def _open_promises(tmp_path: Path, *, verbatim: str, summary: str) -> list
         "今晚直播取消了",
         "明天直播吗？",
         "我们没有约定过",
+        "你答应过我明天直播",
+        "你答应过我，明天直播",
+        "你约定过我的",
+        "你明天直播吧",
+        "今晚直播，好吗？",
+        "今晚直播，行不行",
+        "我不答应，你明天直播吧",
+        "我没答应下次直播一定带大家去看海",
+        "明天直播还是不播",
+        "明天直播不会办了",
     ],
 )
 async def test_rule_mode_ignores_refusals_and_questions(tmp_path: Path, verbatim: str) -> None:
@@ -72,11 +90,25 @@ async def test_rule_mode_ignores_refusals_and_questions(tmp_path: Path, verbatim
         "我没说不行，这件事我答应了",
         "明天直播不取消",
         "下次直播一定带大家去看海",
+        "你和我约定好周五修桥",
+        "明天直播不会取消",
+        "明天直播没取消",
+        "明天直播不会停播",
+        "别忘了明天直播",
+        "今晚直播吗？我答应大家周五修桥",
     ],
 )
 async def test_rule_mode_keeps_real_promises(tmp_path: Path, verbatim: str) -> None:
     """真正答应下来的话仍要记账，包括字面带否定字、实际没有否定的说法。"""
-    assert await _open_promises(tmp_path, verbatim=verbatim, summary="和群友闲聊") == ["和群友闲聊"]
+    summary = verbatim.replace("明天", "次日").replace("今晚", "当晚")
+    assert await _open_promises(tmp_path, verbatim=verbatim, summary=summary) == [summary]
+
+
+async def test_rule_mode_retains_explicit_promise(tmp_path: Path) -> None:
+    """接入端写明约定内容时仍沿用原有入账路径。"""
+    assert await _open_promises(
+        tmp_path, verbatim="我答应过什么？", summary="确认约定", explicit="周五一起修桥"
+    ) == ["周五一起修桥"]
 
 
 async def test_rule_mode_prefers_verbatim_over_summary(tmp_path: Path) -> None:
