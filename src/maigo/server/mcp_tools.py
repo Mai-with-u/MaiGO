@@ -162,7 +162,7 @@ def tool_definitions() -> List[types.Tool]:
                     "branch_id": {"type": "string", "description": "来源分支标识，如 bilibili_ops / x_ops / tg_channels"},
                     "idempotency_key": {"type": "string", "description": "幂等去重键（如 bili-watch-BV1xx），重复调用自动判重"},
                     "title": {"type": "string", "description": "见闻简短标题（1~120字）"},
-                    "summary": {"type": "string", "description": "见闻核心内容摘要（1~1000字）"},
+                    "summary": {"type": "string", "minLength": 1, "maxLength": 1000, "description": "见闻核心内容摘要，建议 1 至 3 句，最多 1000 字"},
                     "reaction": {"type": "string", "default": "", "description": "麦麦第一人称简短感想或可聊角度"},
                     "scope_type": {
                         "type": "string",
