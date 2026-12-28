@@ -350,6 +350,9 @@ class BoardMessageIn(EventIn):
             if text in cleaned:
                 raise ValueError("同一个端提及了两次")
             cleaned.append(text)
+        # 私聊不能进入后台工作收件箱，拒绝无法被领取的模式。
+        if info.data.get("metadata", {}).get("manual_receipt") is True and info.data.get("visibility") == "private":
+            raise ValueError("私聊留言不支持后台领取")
         own = str(info.data.get("branch_id") or "").strip().lower()
         if own in cleaned:
             raise ValueError("不能提及自己")

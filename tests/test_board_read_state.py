@@ -337,3 +337,31 @@ async def test_dashboard_list_filters_and_material_download(tmp_path) -> None:
                 ("取留言附图", "ok", ""),
             ]
             assert not any(entry.kind == "other" for entry in entries)
+
+
+async def test_manual_inbox_survives_background_reads(tmp_path) -> None:
+    app = create_app(make_config(tmp_path))
+    async with app.router.lifespan_context(app), make_client(app) as client:
+        # 模拟查证期间又到了一条新请求，任意次数查背景均不得抢走它。
+        payload = dict(branch_id="sender", idempotency_key="task-one", kind="browsed",
+                       occurred_at_ms=1000, actor_role="system", visibility="group",
+                       summary="核对植物图鉴", to=["reader"], metadata={"manual_receipt": True})
+        posted = await client.post("/api/v1/board/messages", json=payload)
+        mid = posted.json()["message_id"]
+        params = {"branch_id": "reader"}
+        for _ in range(2):
+            view = await client.get("/api/v1/views/context", params=params)
+            assert not view.json()["board_messages"]
+            inbox = await client.get("/api/v1/board/inbox", params=params)
+            assert [item["id"] for item in inbox.json()] == [mid]
+        ack = "/api/v1/board/received"
+        wrong = await client.post(ack, json={"branch_id": "other", "message_ids": [mid]})
+        assert wrong.json()["count"] == 0
+        for expected in (1, 0):
+            result = await client.post(ack, json={**params, "message_ids": [mid]})
+            assert result.json()["count"] == expected
+        assert not (await client.get("/api/v1/board/inbox", params=params)).json()
+        check = "/api/v1/events/received"
+        for branch, found in (("sender", True), ("reader", False)):
+            res = await client.post(check, json={"branch_id": branch, "keys": ["task-one", "unknown"]})
+            assert res.json() == (["task-one"] if found else [])

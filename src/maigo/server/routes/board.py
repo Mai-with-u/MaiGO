@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from sqlite3 import Connection
 
-from maigo.core.board import BoardPostRejected
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, Field
+
+from maigo.core.board import BoardPostRejected, to_projection
 from maigo.core.interactions import KIND_BOARD, KIND_MEDIA, note_interaction
 from maigo.core.models import BoardMaterialDraft
 from maigo.core.privacy import branch_label
 from maigo.server.auth import CtxDep, require_auth
-from maigo.server.schemas import BoardMessageIn, BoardPostOut, to_new_event
+from maigo.server.schemas import BoardMessageIn, BoardMessageOut, BoardPostOut, to_board_message_out, to_new_event
 
 router = APIRouter(dependencies=[Depends(require_auth)])
 
@@ -58,3 +61,49 @@ async def read_board_material(material_id: int, ctx: CtxDep) -> Response:
     row, data = found
     note_interaction(kind=KIND_MEDIA, summary="取留言附图")
     return Response(content=data, media_type=row.mime_type or "application/octet-stream")
+
+
+class Receipt(BaseModel):
+    branch_id: str = Field(min_length=1, max_length=64)
+    message_ids: list[int] = Field(min_length=1, max_length=32)
+
+
+class EventKeys(BaseModel):
+    branch_id: str = Field(min_length=1, max_length=64)
+    keys: list[str] = Field(min_length=1, max_length=32)
+
+
+@router.get("/api/v1/board/inbox")
+async def pending_messages(ctx: CtxDep, branch_id: str = Query(min_length=1, max_length=64)) -> list[BoardMessageOut]:
+    """只读领取明确要求回执的非私聊留言，客户端持久化后再确认。"""
+    def load(conn: Connection) -> list[BoardMessageOut]:
+        # 背景查询和签出永远不消费这类留言，投影仍要去除原始账号。
+        rows = ctx.board_repo.list_unread_for_branch(
+            conn, target_branch=branch_id.strip().lower(), visibilities=("public", "group"), limit=32, manual=True
+        )
+        known = [item.external_id for item in ctx.persons_repo.list_all_identities(conn)] if rows else []
+        return [to_board_message_out(to_projection(row, known)) for row in rows]
+
+    return await ctx.db.run(load)
+
+
+@router.post("/api/v1/board/received")
+async def acknowledge(payload: Receipt, ctx: CtxDep) -> dict[str, int]:
+    # 仅确认本分支当前可取的留言，避免误改普通通知或私聊的阅读状态。
+    rows = await pending_messages(ctx, payload.branch_id)
+    ids = [row.id for row in rows if row.id in payload.message_ids]
+    return {"count": await ctx.board.mark_read(message_ids=ids, target_branch=payload.branch_id)}
+
+
+@router.post("/api/v1/events/received")
+async def received_events(payload: EventKeys, ctx: CtxDep) -> list[str]:
+    # 上报方只按本分支的幂等键确认持久化结果，不返回原文或账号。
+    def lookup(conn: Connection) -> list[str]:
+        marks = ",".join("?" for _ in payload.keys)
+        rows = conn.execute(
+            f"SELECT idempotency_key FROM experience_events WHERE branch_id=? AND idempotency_key IN ({marks})",
+            (payload.branch_id.strip(), *payload.keys),
+        )
+        return [row[0] for row in rows]
+
+    return await ctx.db.run(lookup)

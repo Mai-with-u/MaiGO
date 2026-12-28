@@ -131,6 +131,7 @@ class BoardRepo:
         target_branch: str,
         visibilities: Sequence[str],
         limit: int,
+        manual: bool = False,
     ) -> List[BoardMessageRow]:
         """提及某个端、那个端还没读的留言，旧的在前；只取这个端的目标场合看得见的。"""
         if not visibilities:
@@ -142,10 +143,11 @@ class BoardRepo:
             JOIN board_targets d ON d.message_id = m.id
             WHERE d.target_branch = ? AND d.read_at_ms IS NULL
               AND m.visibility IN ({placeholders})
+              AND (json_type(e.metadata_json, '$.manual_receipt') IS 'true') = ?
             ORDER BY m.created_at_ms ASC, m.id ASC
             LIMIT ?
             """,
-            (target_branch, *visibilities, limit),
+            (target_branch, *visibilities, int(manual), limit),
         ).fetchall()
         messages = [_row_to_message(row) for row in rows]
         return self._attach(conn, messages, with_targets=False)
