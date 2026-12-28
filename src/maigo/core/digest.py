@@ -6,6 +6,7 @@ import asyncio
 import re
 import sqlite3
 from dataclasses import dataclass, replace
+from difflib import SequenceMatcher
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from maigo.config import SynthesizerConfig
@@ -576,7 +577,8 @@ class ChronicleSynthesizer:
                 and not eff_url
                 and not meta.get("scope_type")
             ):
-                lower_cand = f"{tcand.title} {tcand.summary} {src.verbatim}".lower()
+                # 生成的候选可能复述对方的话，只认本人真实说出的内容。
+                lower_cand = src.verbatim
                 for wt in active_world_topics:
                     if src.branch_id not in wt.consumed_branches and self._topic_mentioned(wt, lower_cand):
                         consumed_row = self._topics.mark_consumed(conn, topic_id=wt.id, branch_id=src.branch_id)
@@ -936,7 +938,8 @@ class ChronicleSynthesizer:
                             now_ms_val=ev.occurred_at_ms,
                         )
                 continue
-            combined_text = f"{ev.summary} {ev.verbatim}".lower()
+            # 本人发言要用原话，不能拿含有对方语境的摘要推断本人兴趣。
+            combined_text = ev.verbatim if ev.kind == "speech" else (ev.verbatim or ev.summary)
             for topic in active_topics:
                 if topic.source_event_id == ev.id or ev.branch_id in topic.consumed_branches:
                     continue
@@ -959,23 +962,28 @@ class ChronicleSynthesizer:
 
     @staticmethod
     def _topic_mentioned(topic: TopicSeedRow, lower_text: str) -> bool:
-        """判断麦麦发言是否聊及某条待聊话题（按核心标题或半数以上重合 2-gram 判定）。"""
-        title = re.sub(r"[\s，。！？、“”\"'（）()]+", "", topic.title).lower()
-        title = re.sub(r"\[[^\]]*\]", "", title)
-        compact_text = re.sub(r"\s+", "", lower_text)
-        if len(title) >= 3 and title in compact_text:
+        """仅以相同来源、完整标题或有辨识度的连续词组确认话题。"""
+        # 区分路径大小写和查询参数，禁止仅凭相同站名或网址碎片登记已聊。
+        pattern = r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+"
+        links = [url.rstrip(".,!)") for url in re.findall(pattern, lower_text, re.I)]
+        source = topic.source_url
+        if source and any(url == source or url.startswith(source + "?") and "?" not in source for url in links):
             return True
-        if len(title) >= 4:
-            # 去掉常见动作前缀（如“刷到”）提升核心名词命中率
-            core = re.sub(r"^(?:刷到|看到|听说|聊到)(?:一个|用)?", "", title)
-            if len(core) >= 4 and core in compact_text:
-                return True
-            tokens = {core[i : i + 2] for i in range(max(0, len(core) - 1))}
-            if not tokens:
-                return False
-            hits = sum(1 for tok in tokens if tok in compact_text)
-            return hits >= min(4, max(2, (len(tokens) + 1) // 2))
-        return False
+        text = re.sub(pattern, " ", lower_text, flags=re.I).lower()
+        title = re.sub(r"\[[^\]]*\]", "", topic.title).lower()
+        title = re.sub(r"^(?:刷到|看到|听说|聊到)(?:一个|用)?", "", title.strip())
+        title = re.sub(r"[^\w]", "", title)
+        compact = re.sub(r"[^\w]", "", text)
+        if len(title) < 3 or not compact:
+            return False
+        if title in compact:
+            return True
+        # 中文标题允许省略前后修饰，但一个英文产品名或一堆零散字符不能代表整条见闻。
+        if len(title) < 6 or len(compact) < 6:
+            return False
+        block = SequenceMatcher(None, title, compact).find_longest_match()
+        return (block.size >= 6 and block.size * 2 >= len(title)
+                and not title[block.a:block.a + block.size].isascii())
 
     def _seal_slot_row(self, conn: sqlite3.Connection, slot: DailyChronicleRow) -> None:
         self._chronicle.upsert_slot(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Sequence
 
 import httpx
@@ -1515,3 +1516,14 @@ async def test_private_change_of_mind_keeps_public_stance_until_said_publicly(tm
     brief = await public_brief()
     assert "香菜拌牛肉真香" in brief and "我不吃香菜" not in brief
     await db.close()
+
+
+def test_matching_requires_actual_subject_or_source() -> None:
+    # 不相关网址、零散英文字符、普通的游戏名都不足以证明聊过特定视频。
+    topic = SimpleNamespace(title="Create 自动化车间演示与设备选型", source_url="https://example.invalid/watch/blue")
+    check = ChronicleSynthesizer._topic_mentioned
+    assert not check(topic, "看链接 https://example.invalid/create/other")
+    assert not check(topic, "我最近在玩 create")
+    assert check(topic, "我看了 https://example.invalid/watch/blue?from=sample")
+    assert not check(topic, "看 https://example.invalid/watch/blueberry")
+    assert check(topic, "自动化车间演示与设备选型讲得挺好")

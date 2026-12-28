@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence
@@ -34,6 +35,10 @@ def _row_to_event(row: sqlite3.Row) -> ExperienceEventRow:
     ]
     raw_meta = json.loads(row["metadata_json"] or "{}")
     metadata: Dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+    # 旧版合并窗口把对方提示夹在原话中。读取时去掉旧前缀，保留原件以便核对。
+    verbatim = str(row["verbatim"])
+    if metadata.get("merged_window") and not metadata.get("self_only") and row["actor_role"] == "self":
+        verbatim = re.sub(r"(?m)^\[[^\n]*?\] -> ", "", verbatim)
     return ExperienceEventRow(
         id=int(row["id"]),
         idempotency_key=str(row["idempotency_key"]),
@@ -46,7 +51,7 @@ def _row_to_event(row: sqlite3.Row) -> ExperienceEventRow:
         context_scope=str(row["context_scope"]),
         actors=actors,
         summary=str(row["summary"]),
-        verbatim=str(row["verbatim"]),
+        verbatim=verbatim,
         reaction=str(row["reaction"]),
         save_id=str(row["save_id"]) if row["save_id"] is not None else None,
         metadata=metadata,
