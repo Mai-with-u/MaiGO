@@ -35,6 +35,7 @@ from maigo.core.board import (
     render_live_lines,
     to_projection,
 )
+from maigo.core.energy import energy_hint, energy_view
 from maigo.core.content_guard import check_qq_board_share, is_safe_for_qq_projection
 from maigo.core.models import (
     BoardMessageRow,
@@ -153,6 +154,7 @@ class ContextProjection:
     stable_brief: Optional[str]
     stable_unchanged: bool
     live_context: str
+    energy: int
     actor_cards: List[ActorCardProjection]
     fresh_topics: List[TopicProjection]
     open_promises: List[AnchorProjection]
@@ -390,6 +392,8 @@ class ViewProjector:
                         links=[(m.url, m.title) for m in row.materials if m.kind == "link"],
                     ).allowed
                 ]
+            # 共享精力只随实时动态投影，不追加到稳定背景或前缀摘要。
+            energy = int(energy_view(conn, now)["energy"])
             live_text = self._render_live_context(
                 current_day=current_day,
                 branch_id=branch_id,
@@ -514,7 +518,8 @@ class ViewProjector:
                 brief_etag=etag,
                 stable_brief=None if unchanged else stable_text,
                 stable_unchanged=unchanged,
-                live_context=live_text,
+                live_context=(live_text + "\n" + energy_hint(energy)).strip(),
+                energy=energy,
                 actor_cards=actor_cards,
                 fresh_topics=topics_proj,
                 open_promises=promise_projs,

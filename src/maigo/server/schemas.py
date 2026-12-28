@@ -489,6 +489,7 @@ def to_schedule_projection_out(item: ScheduleProjection) -> ScheduleProjectionOu
 class ContextViewOut(BaseModel):
     """流式端拉取的上下文视图，含稳定背景与实时动态。"""
 
+    energy: int = Field(ge=0, le=100)
     brief_etag: str
     stable_unchanged: bool = False
     stable_brief: Optional[str] = None
@@ -546,6 +547,7 @@ class PersonDirectoryEntryOut(BaseModel):
 class CheckoutResponse(BaseModel):
     """开播签出打包快照。"""
 
+    energy: int = Field(ge=0, le=100)
     checkout_id: str
     brief_etag: str
     stable_brief: str
@@ -583,6 +585,7 @@ class HeartbeatRequest(BaseModel):
 class HeartbeatResponse(BaseModel):
     """心跳响应（含自上次游标以来的未送达跨端实时信令与增量公共话题）。"""
 
+    energy: int = Field(ge=0, le=100)
     ok: bool = True
     checkout_id: str
     consumed_count: int = 0

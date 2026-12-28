@@ -12,6 +12,7 @@ from fastapi.responses import StreamingResponse
 from maigo.core.commands import BranchCommand
 from maigo.core.context import parse_active_actors
 from maigo.core.ingest import KnowledgeEntityDraft, KnowledgeRelationDraft, SightingRejected
+from maigo.core.energy import energy_view
 from maigo.core.interactions import KIND_ARCHIVE, KIND_EVENTS, KIND_KNOWLEDGE, KIND_PULL, KIND_RECALL, KIND_SIGNAL, KIND_TOPIC, note_interaction
 from maigo.core.models import NewEpisodeRecord, SightingDraft
 from maigo.core.privacy import normalize_visibility, sanitize_for_model
@@ -195,6 +196,7 @@ async def get_context_view(
         stable_unchanged=proj.stable_unchanged,
         stable_brief=proj.stable_brief,
         live_context=proj.live_context,
+        energy=proj.energy,
         actor_cards=[
             ActorCardOut(
                 person_id=card.person_id,
@@ -694,3 +696,9 @@ async def ack_branch_command(
         summary=f"指令回执 {updated.action} -> {updated.outcome or updated.status}",
     )
     return _command_to_out(updated)
+
+
+@router.get("/api/v1/views/energy")
+async def read_energy(ctx: CtxDep) -> dict[str, int | bool]:
+    """独立只读视图，不消费留言，不写入在线状态或发言。"""
+    return await ctx.db.run(lambda conn: energy_view(conn, ctx.clock_ms()))

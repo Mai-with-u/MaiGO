@@ -10,6 +10,7 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+from maigo.core.energy import energy_view
 from maigo.core.interactions import (
     KIND_CHECKIN,
     KIND_CHECKOUT,
@@ -188,6 +189,7 @@ async def checkout_session(
         brief_etag=proj.brief_etag,
         stable_brief=proj.stable_brief or "",
         live_context=proj.live_context,
+        energy=proj.energy,
         open_promises=[
             AnchorProjectionOut(
                 id=a.id,
@@ -275,7 +277,10 @@ async def heartbeat_session(
         shape="signal" if result.pending_signals else "plain",
         summary=" · ".join(parts),
     )
+    # 使用刚更新的场次心跳，不让接入端各自从满值重新计时。
+    snapshot = await ctx.db.run(lambda conn: energy_view(conn, ctx.clock_ms()))
     return HeartbeatResponse(
+        energy=int(snapshot["energy"]),
         checkout_id=checkout_id,
         consumed_count=result.consumed_count,
         pending_signals=[_signal_row_to_out(s) for s in result.pending_signals],
