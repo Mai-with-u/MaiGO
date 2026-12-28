@@ -1,9 +1,9 @@
-"""跨端内容安全与 QQ 留言板准入守门（政治敏感、地域对立、色暴灰产、X 风险源与低价值纯搞笑混剪拦截）。
+"""跨端内容安全与 QQ 留言板准入守门（政治敏感、地域对立、色暴灰产、X 风险源拦截）。
 
 设计原因：
 1. 三层纵深防线的核心守门层，统一供 ``BoardService``、``EventIngestService`` 与 ``ViewProjector`` 调用；
 2. 严守合规底线：涉及建政、时政敏感议题、地域黑与群体引战、色情暴力违法灰产一律硬拦截，绝不入库或出站；
-3. 区分「认知内化」与「QQ 主动搬运」：悲痛悼念/讣告允许低敏存底但禁主动浮起推群；来自 X/Twitter 的源与纯搞笑混剪水视频（非技术/AI/MC/安全/音游类）严禁经留言板主动推往 QQ 群，避免“建政翻车”或“天天转发水视频刷屏”。
+3. 区分「认知内化」与「QQ 主动搬运」：悲痛悼念/讣告允许低敏存底但禁主动浮起推群；来自 X/Twitter 的源严禁经留言板主动推往 QQ 群；是否值得主动分享由接收端自行决定。
 """
 
 from __future__ import annotations
@@ -133,30 +133,6 @@ _TRAGEDY_OBITUARY_TERMS = (
     "因病离世",
     "意外身亡",
     "告别仪式",
-)
-
-# 纯搞笑水视频/无营养方言混剪搬运特征
-_COMEDY_SHARE_TERMS = (
-    "搞笑视频",
-    "搞笑混剪",
-    "搞笑短片",
-    "沙雕视频",
-    "整蛊视频",
-    "方言混剪",
-    "建议直接空耳",
-    "直接空耳",
-    "腔势太浓",
-    "笑得停不下来",
-    "笑到停不下来",
-    "抽象神作",
-    "抽象短片",
-)
-
-# 存在实质技术/游戏/安全/AI/开源/音游讨论价值时的豁免模式（英文短词带词边界防误放行）
-_HIGH_SIGNAL_TECH_RE = re.compile(
-    r"(?:minecraft|模组|格雷|机械动力|开源|github|漏洞|私钥|证书|算法|架构|论文|虚拟机|音游|编程|编译器|插件|服务器"
-    r"|(?<![a-z])(?:ai|mc|cve)(?![a-z]))",
-    re.IGNORECASE,
 )
 
 # 宿主机外挂词表路径缓存（避免每次检查都同步反复读同一份本地词表）
@@ -310,7 +286,7 @@ def check_qq_board_share(
     """评估留言板投递往 QQ 端（``maibot``）的内容准入资格。
 
     触发条件：贴留言目标包含 ``maibot`` 或投影未读留言给 QQ 端时调用；
-    执行顺序：硬红线 -> X/Twitter 外网高风险源 -> 悲痛悼念 -> 无技术/高信号价值的纯搞笑水视频。
+    执行顺序：硬红线 -> X/Twitter 外网高风险源 -> 悲痛悼念。
     """
     link_titles = " ".join(title for _url, title in links if title)
     link_urls = " ".join(url for url, _title in links if url)
@@ -334,16 +310,6 @@ def check_qq_board_share(
             allowed=False,
             category="tragedy_obituary",
             reason="悲痛悼念与讣告资讯不主动搬运至 QQ 群",
-        )
-
-    # 纯搞笑水视频、方言空耳混剪仅允许后台自己提取认知，严禁直接当搬运素材往群里甩
-    if _contains_any_term(collapsed, compact, _COMEDY_SHARE_TERMS) and not (
-        _HIGH_SIGNAL_TECH_RE.search(collapsed) or _HIGH_SIGNAL_TECH_RE.search(compact)
-    ):
-        return ContentSafetyVerdict(
-            allowed=False,
-            category="low_value_comedy_share",
-            reason="纯搞笑水视频与方言混剪仅允许在见闻库提炼背景认知，禁止推往 QQ 群刷屏",
         )
 
     return ContentSafetyVerdict(allowed=True, category="safe", reason="")

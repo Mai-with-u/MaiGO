@@ -54,8 +54,8 @@ def _base_config(tmp_path: Path, name: str = "guard.sqlite3") -> MaiGOConfig:
     )
 
 
-def test_content_guard_blocks_sensitive_x_comedy_and_allows_tech(tmp_path: Path, monkeypatch) -> None:
-    """验证政治敏感（含拆字与零宽混淆）、地域引战、X 源与纯搞笑混剪拦截，且常规技术安全话题零误伤。"""
+def test_content_guard_preserves_safety_and_leaves_selection_to_receiver(tmp_path: Path, monkeypatch) -> None:
+    """验证政治敏感（含拆字与零宽混淆）、地域引战、X 源拦截与普通视频交付，且常规技术安全话题零误伤。"""
     # 1. 建政、拆字混淆、零宽符混淆与地域引战均硬拦截
     assert check_sighting_content(title="键 政 讨论汇总", summary="关于执政党与国会选举的分析").allowed is False
     assert check_sighting_content(title="近期动态", summary="突发外\u200b交\u200b制\u200b裁与关\u200b税\u200b战升级").allowed is False
@@ -100,15 +100,14 @@ def test_content_guard_blocks_sensitive_x_comedy_and_allows_tech(tmp_path: Path,
     assert x_board_2.allowed is False
     assert x_board_2.category == "high_risk_social_source"
 
-    # 5. 纯搞笑水视频与方言空耳混剪禁推 QQ 群
+    # 5. 普通见闻可以归档，由接收方自行决定是否适合分享
     comedy = check_qq_board_share(
         source_branch="bilibili_ops",
         summary="刷到一部抽象短片方言混剪",
         reaction="两分钟建议直接空耳，笑得停不下来",
         links=[("https://www.bilibili.com/video/BV1demo0002", "方言混剪")],
     )
-    assert comedy.allowed is False
-    assert comedy.category == "low_value_comedy_share"
+    assert comedy.allowed is True
 
     # 6. 技术、MC 模组、安全奇闻（含香港/上海/印度等正常地名背景）完全放行，不误杀
     tech = check_qq_board_share(
@@ -162,7 +161,7 @@ async def test_http_and_mcp_enforce_guard_and_context_filters_legacy_board(tmp_p
             assert mcp_err is True
             assert "拦截" in mcp_text
 
-            # 2. HTTP 与 MCP 贴往 maibot 的留言严格拦截 X 源、建政与纯搞笑混剪
+            # 2. HTTP 与 MCP 贴往 maibot 的留言拦截高风险来源，普通混剪只投递留言
             bad_b_x = await client.post(
                 "/api/v1/board/messages",
                 json={
@@ -179,7 +178,7 @@ async def test_http_and_mcp_enforce_guard_and_context_filters_legacy_board(tmp_p
             )
             assert bad_b_x.status_code == 400
 
-            bad_b_comedy, bad_b_err = await _dispatch_tool(
+            _comedy, comedy_err = await _dispatch_tool(
                 ctx,
                 name="maigo_post_board",
                 args={
@@ -191,8 +190,7 @@ async def test_http_and_mcp_enforce_guard_and_context_filters_legacy_board(tmp_p
                     "links": [{"url": "https://www.bilibili.com/video/BV1demo0009", "title": "搞笑混剪"}],
                 },
             )
-            assert bad_b_err is True
-            assert "禁止推往 QQ 群" in bad_b_comedy
+            assert comedy_err is False
 
             # 3. 悲痛悼念见闻：即使上报时声明 cross_branch_allowed=True，入库后强制改 False 且不上主动 topics
             obit_res = await client.post(
@@ -259,7 +257,8 @@ async def test_http_and_mcp_enforce_guard_and_context_filters_legacy_board(tmp_p
             )
             assert view_resp.status_code == 200
             data = view_resp.json()
-            assert data["board_messages"] == []
+            # 普通视频可以留下，历史高风险留言仍不能进入投影。
+            assert [item["summary"] for item in data["board_messages"]] == ["刷到一个方言混剪搞笑短片"]
             assert all("去世" not in t["title"] for t in data["fresh_topics"])
 
 
