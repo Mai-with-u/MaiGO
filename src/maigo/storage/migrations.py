@@ -612,6 +612,19 @@ def _migrate_v13(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_v14(conn: sqlite3.Connection) -> None:
+    """升级版本 14：为观点与约定条目补充来源群一列。
+
+    约定从 QQ 群消息中提取时，把源事件摘要里记录的来源群（群名，或群名缺失时
+    回落的群号文本）一并落库，供直播端交付委托成果时选对目标群。存量条目该列
+    为空串，照常下发且不携带群信息，行为不变。
+    """
+    cols = _column_names(conn, "persona_anchors")
+    if "source_group" not in cols:
+        conn.execute("ALTER TABLE persona_anchors ADD COLUMN source_group TEXT NOT NULL DEFAULT ''")
+    conn.commit()
+
+
 MIGRATIONS: List[Tuple[int, MigrationFn]] = [
     (1, _migrate_v1),
     (2, _migrate_v2),
@@ -626,6 +639,7 @@ MIGRATIONS: List[Tuple[int, MigrationFn]] = [
     (11, _migrate_v11),
     (12, _migrate_v12),
     (13, _migrate_v13),
+    (14, _migrate_v14),
 ]
 
 

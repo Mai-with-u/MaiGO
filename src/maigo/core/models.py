@@ -96,6 +96,8 @@ class PersonaAnchorRow:
     created_at_ms: int
     updated_at_ms: int
     superseded_by_id: Optional[int] = None
+    # 来源群：约定从 QQ 群消息中提取时源事件摘要里记录的群名（或群号文本），非群聊来源为空串
+    source_group: str = ""
 
 
 @dataclass(frozen=True)

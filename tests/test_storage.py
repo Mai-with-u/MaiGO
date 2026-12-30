@@ -393,3 +393,92 @@ async def test_v1_to_v2_migration_arcs_embeddings_and_trigram(tmp_path: Path) ->
 
     await db.run(_verify)
     await db.close()
+
+
+async def test_legacy_db_migrates_source_group_column_and_keeps_rows(tmp_path: Path) -> None:
+    """校验老版本数据库迁移到 v14 后 persona_anchors 补上来源群列，存量行该列为空且数据无损。"""
+    clock = FakeClock()
+    db_file = tmp_path / "legacy_source_group.sqlite3"
+    raw_conn = sqlite3.connect(db_file)
+    raw_conn.executescript(
+        """
+        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);
+        INSERT INTO schema_migrations (version, applied_at_ms) VALUES (1, 1000);
+        CREATE TABLE experience_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            idempotency_key TEXT NOT NULL,
+            branch_id TEXT NOT NULL,
+            occurred_at_ms INTEGER NOT NULL,
+            ingested_at_ms INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            actor_role TEXT NOT NULL,
+            visibility TEXT NOT NULL,
+            context_scope TEXT NOT NULL DEFAULT '',
+            actors_json TEXT NOT NULL DEFAULT '[]',
+            summary TEXT NOT NULL,
+            verbatim TEXT NOT NULL DEFAULT '',
+            reaction TEXT NOT NULL DEFAULT '',
+            save_id TEXT,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            synthesized_at_ms INTEGER,
+            UNIQUE (branch_id, idempotency_key)
+        );
+        CREATE TABLE persona_anchors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            anchor_type TEXT NOT NULL,
+            content TEXT NOT NULL,
+            verbatim TEXT NOT NULL DEFAULT '',
+            source_event_id INTEGER REFERENCES experience_events(id) ON DELETE SET NULL,
+            branch_id TEXT NOT NULL,
+            visibility TEXT NOT NULL DEFAULT 'public',
+            save_id TEXT,
+            target_person_id INTEGER,
+            status TEXT NOT NULL CHECK (status IN ('active', 'open', 'closed', 'void')),
+            note TEXT NOT NULL DEFAULT '',
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        INSERT INTO experience_events (idempotency_key, branch_id, occurred_at_ms, ingested_at_ms, kind, actor_role, visibility, summary, verbatim)
+        VALUES ('old-1', 'maibot', 10000, 10000, 'speech', 'self', 'group', '答应下次直播补发照片', '下次一定补发');
+        INSERT INTO persona_anchors (anchor_type, content, verbatim, source_event_id, branch_id, visibility, status, created_at_ms, updated_at_ms)
+        VALUES ('promise', '答应下次直播补发照片', '下次一定补发', 1, 'maibot', 'group', 'open', 10000, 10000);
+        """
+    )
+    raw_conn.commit()
+    raw_conn.close()
+
+    db = MaiGODatabase(db_file, clock_ms=clock)
+    await db.initialize()
+    anchor_repo = PersonaAnchorRepo(clock_ms=clock)
+
+    def _verify(conn: sqlite3.Connection) -> None:
+        # 迁移已推进到当前版本，且再次应用保持幂等
+        ver = apply_migrations(conn, clock_ms=clock)
+        assert ver == SCHEMA_VERSION
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(persona_anchors)")}
+        assert "source_group" in cols
+
+        # 存量约定无损保留，来源群为空串（旧行为不变）
+        rows = anchor_repo.list_anchors(conn, anchor_type="promise")
+        assert len(rows) == 1
+        assert rows[0].content == "答应下次直播补发照片"
+        assert rows[0].source_group == ""
+
+        # 新写入的约定可带来源群并原样读回
+        created = anchor_repo.create(
+            conn,
+            anchor_type="promise",
+            content="答应开播给群友发新建灯塔截图",
+            verbatim="开播就发截图",
+            source_event_id=1,
+            branch_id="maibot",
+            visibility="group",
+            status="open",
+            source_group="某开发群",
+        )
+        fetched = anchor_repo.get_by_id(conn, created.id)
+        assert fetched is not None
+        assert fetched.source_group == "某开发群"
+
+    await db.run(_verify)
+    await db.close()

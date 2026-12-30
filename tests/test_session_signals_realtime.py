@@ -323,7 +323,7 @@ async def test_v3_to_v4_migration_preserves_sessions_and_adds_signals(tmp_path: 
         return ver, live_json, sig_cnt
 
     ver, live_json, sig_cnt = await db.run(_check)
-    assert ver == SCHEMA_VERSION == 13
+    assert ver == SCHEMA_VERSION
     assert live_json == "{}"
     assert sig_cnt == 0
     await db.close()
@@ -558,7 +558,7 @@ async def test_v4_to_v5_migration_preserves_signals_and_enables_idea_media(tmp_p
         return ver, str(old_row[0]), str(old_row[1])
 
     ver, old_content, old_media = await db.run(_verify)
-    assert ver == SCHEMA_VERSION == 13
+    assert ver == SCHEMA_VERSION
     assert old_content == "旧托付事项"
     assert old_media == ""
     await db.close()
@@ -936,7 +936,7 @@ def test_signal_correction_v11_upgrade_idempotent() -> None:
         db.execute(
             "INSERT INTO session_signals (checkout_id,direction,kind,source_branch,content,created_at_ms,updated_at_ms) VALUES ('demo','to_live','action','maibot','旧事项',1,1)"
         )
-        assert apply_migrations(db) == apply_migrations(db) == 13
+        assert apply_migrations(db) == apply_migrations(db) == SCHEMA_VERSION
         assert db.execute("SELECT content,corrected_content FROM session_signals").fetchone() == ("旧事项", "")
         assert db.execute("SELECT count(*) FROM schema_migrations WHERE version=12").fetchone() == (1,)
 
@@ -1005,7 +1005,7 @@ def test_binding_migration_only_adds_nullable_evidence(tmp_path: Path) -> None:
         db.execute(
             "INSERT INTO session_signals (checkout_id,direction,kind,source_branch,content,requester,created_at_ms,updated_at_ms) VALUES ('demo','to_live','action','maibot','旧事项','群友甲',1,1)"
         )
-        assert apply_migrations(db) == apply_migrations(db) == 13
+        assert apply_migrations(db) == apply_migrations(db) == SCHEMA_VERSION
         assert db.execute(
             "SELECT content,requester_binding_id,requester_person_id FROM session_signals"
         ).fetchone() == ("旧事项", None, None)

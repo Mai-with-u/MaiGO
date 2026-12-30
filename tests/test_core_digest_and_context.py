@@ -388,6 +388,83 @@ async def test_same_slot_resynthesis_does_not_resurrect_closed_promise(tmp_path)
     await db.close()
 
 
+async def test_promise_source_group_recorded_and_sanitized_in_projection(tmp_path) -> None:
+    """约定从 QQ 群消息提取时落库来源群；投影时群名下发、回落群号按脱敏纪律置空。"""
+    clock = MutableClock(_ms(2026, 11, 24, 20, 0))
+    db = MaiGODatabase(tmp_path / "promise_group.sqlite3", clock_ms=clock)
+    await db.initialize()
+    identity = IdentityService(db, clock_ms=clock)
+    event_repo = ExperienceEventRepo(clock_ms=clock)
+    synth = ChronicleSynthesizer(
+        db,
+        identity=identity,
+        config=SynthesizerConfig(auto_background=False),
+        clock_ms=clock,
+    )
+    projector = ViewProjector(
+        db, identity=identity, clock_ms=clock, retrieval=HybridRecallService(db, identity=identity, clock_ms=clock)
+    )
+
+    afternoon_ts = _ms(2026, 11, 24, 15, 0)
+    await db.run(
+        lambda c: event_repo.ingest_batch(
+            c,
+            [
+                NewExperienceEvent(
+                    idempotency_key="group-named-1",
+                    branch_id="maibot",
+                    occurred_at_ms=afternoon_ts,
+                    kind="speech",
+                    actor_role="self",
+                    visibility="group",
+                    summary="在群「某开发群」回应（[群友甲]：帮我修张图）：答应，开播就给你",
+                    verbatim="我答应今晚直播就把修好的图发你！",
+                ),
+                NewExperienceEvent(
+                    idempotency_key="group-fallback-id-2",
+                    branch_id="maibot",
+                    occurred_at_ms=afternoon_ts + 1000,
+                    kind="speech",
+                    actor_role="self",
+                    visibility="group",
+                    summary="在群「987654321」说：答应下次直播放新存档",
+                    verbatim="答应下次直播一定放新存档！",
+                ),
+                NewExperienceEvent(
+                    idempotency_key="live-no-group-3",
+                    branch_id="amaidesu",
+                    occurred_at_ms=afternoon_ts + 2000,
+                    kind="speech",
+                    actor_role="self",
+                    visibility="public",
+                    summary="答应今晚直播示范新皮肤",
+                    verbatim="今晚直播我答应给大家示范新皮肤！",
+                ),
+            ],
+        )
+    )
+    await synth.synthesize_pending(force_seal=False)
+
+    anchors = await db.run(lambda c: synth._anchors.list_anchors(c, anchor_type="promise", statuses=["open"]))
+    assert len(anchors) == 3
+    anchor_by_event = {a.source_event_id: a for a in anchors}
+    # 群名来源按源事件摘要原样落库
+    assert anchor_by_event[1].source_group == "某开发群"
+    # 群名缺失时互通端回落记群号，库内照原样保存，不下发
+    assert anchor_by_event[2].source_group == "987654321"
+    # 直播间来源无群
+    assert anchor_by_event[3].source_group == ""
+
+    view = await projector.build_context(branch_id="amaidesu", target_visibility="group")
+    group_by_id = {p.id: p.source_group for p in view.open_promises}
+    assert group_by_id[anchor_by_event[1].id] == "某开发群"
+    # 数字群号属原始平台数字账号，投影前置空
+    assert group_by_id[anchor_by_event[2].id] == ""
+    assert group_by_id[anchor_by_event[3].id] == ""
+
+    await db.close()
+
+
 async def test_v2_life_arcs_mood_wake_hint_stance_evolution_and_stale_promises(tmp_path) -> None:
     """验证 v0.2 持续主线、情绪标注、早间作息留白、观点取代及超期约定自动标 stale。"""
     from maigo.core import ArcCandidate

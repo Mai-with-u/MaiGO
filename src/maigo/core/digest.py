@@ -58,10 +58,20 @@ logger = get_logger("services.synthesizer")
 # 用于判定两条相似观点表述是否存在正反极性冲突，避免把相反态度误合并跳过
 _NEG_STANCE_RE = re.compile(r"(?:反对|讨厌|不喜欢|不太喜欢|不爱|不支持|反感|拒绝|别再|不要再)")
 
+# 用于从 QQ 互通端上报的发言摘要里提取来源群：互通端把群名（或群名缺失时回落的群号）
+# 以「在群「名」」前缀拼进摘要，约定落库时随源事件一并记下，供直播端交付委托时选对目标群
+_SOURCE_GROUP_RE = re.compile(r"在群「([^」]+)」")
+
 
 def _has_opposite_stance_polarity(text_a: str, text_b: str) -> bool:
     """判断两段观点文字是否在否定/反对极性上存在明显一正一反冲突。"""
     return bool(_NEG_STANCE_RE.search(text_a)) != bool(_NEG_STANCE_RE.search(text_b))
+
+
+def _extract_source_group(summary: str) -> str:
+    """从源事件摘要提取来源群文本（群名或群号，互通端怎么记就存什么）；非群聊来源返回空串。"""
+    match = _SOURCE_GROUP_RE.search(str(summary or ""))
+    return match.group(1).strip() if match else ""
 
 
 def build_synthesis_summary(trigger: str, report: SynthesisReport) -> str:
@@ -884,6 +894,7 @@ class ChronicleSynthesizer:
                 target_person_id=target_pid,
                 status=raw_status,
                 note=sanitize_for_model(cand.note, known_external_ids),
+                source_group=_extract_source_group(src.summary),
             )
             created += 1
             index_items.append(("anchor", created_row.id, clean_content))

@@ -62,6 +62,7 @@ def _row_to_anchor(row: sqlite3.Row) -> PersonaAnchorRow:
         superseded_by_id=(
             int(row["superseded_by_id"]) if "superseded_by_id" in keys and row["superseded_by_id"] is not None else None
         ),
+        source_group=str(row["source_group"]) if "source_group" in keys else "",
     )
 
 
@@ -85,6 +86,7 @@ class PersonaAnchorRepo:
         target_person_id: Optional[int] = None,
         status: Optional[str] = None,
         note: str = "",
+        source_group: str = "",
     ) -> PersonaAnchorRow:
         """创建一条新的观点或约定条目。"""
         now = int(self._clock_ms())
@@ -94,8 +96,8 @@ class PersonaAnchorRepo:
             INSERT INTO persona_anchors (
                 anchor_type, content, verbatim, source_event_id, branch_id,
                 visibility, save_id, target_person_id, status, note,
-                created_at_ms, updated_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                source_group, created_at_ms, updated_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 anchor_type,
@@ -108,6 +110,7 @@ class PersonaAnchorRepo:
                 target_person_id,
                 resolved_status,
                 note,
+                str(source_group or "").strip(),
                 now,
                 now,
             ),

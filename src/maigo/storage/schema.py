@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION: int = 13
+SCHEMA_VERSION: int = 14
 
 EXPECTED_TABLES: tuple[str, ...] = (
     "schema_migrations",
@@ -185,6 +185,7 @@ CREATE TABLE IF NOT EXISTS persona_anchors (
     status TEXT NOT NULL CHECK (status IN ('active', 'open', 'closed', 'void', 'superseded', 'stale')),
     superseded_by_id INTEGER REFERENCES persona_anchors(id) ON DELETE SET NULL,
     note TEXT NOT NULL DEFAULT '',
+    source_group TEXT NOT NULL DEFAULT '',
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
 );

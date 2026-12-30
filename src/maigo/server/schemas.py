@@ -142,6 +142,8 @@ class AnchorProjectionOut(BaseModel):
     save_id: Optional[str] = None
     target_person_id: Optional[int] = None
     target_person_name: str = ""
+    # 来源群：约定来源事件所在 QQ 群的群名（群号按脱敏纪律不下发）；非群聊来源为空串
+    source_group: str = ""
 
 
 class ActiveSessionOut(BaseModel):

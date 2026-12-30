@@ -92,6 +92,14 @@ if TYPE_CHECKING:
     from maigo.core.recall import HybridRecallService, RecallResult
 
 
+def _sanitize_source_group(raw_group: str, known_external_ids: Sequence[str]) -> str:
+    """脱敏约定条目的来源群；群名缺失时互通端会回落记群号，数字账号按纪律不下发，投影为空。"""
+    cleaned = sanitize_for_model(str(raw_group or ""), known_external_ids).strip()
+    if not cleaned or "[账号已脱敏]" in cleaned:
+        return ""
+    return cleaned
+
+
 @dataclass(frozen=True)
 class TopicProjection:
     """投影给接入端的见闻与待聊话题条目（含视角、信源可信度、事件日期与消费轨迹附注）。"""
@@ -129,6 +137,8 @@ class AnchorProjection:
     save_id: Optional[str]
     target_person_id: Optional[int] = None
     target_person_name: str = ""
+    # 来源群：约定来源事件所在 QQ 群的群名（群号按脱敏纪律不下发，投影为空）；非群聊来源为空串
+    source_group: str = ""
 
 
 @dataclass(frozen=True)
@@ -487,6 +497,7 @@ class ViewProjector:
                         if p.target_person_id is not None
                         else ""
                     ),
+                    source_group=_sanitize_source_group(p.source_group, all_ext_ids),
                 )
                 for p in visible_promises
             ]
