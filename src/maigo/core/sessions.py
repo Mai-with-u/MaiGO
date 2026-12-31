@@ -66,6 +66,10 @@ class SessionSignalNotFoundError(Exception):
     """指定的场次实时信令不存在（或不属于该场次）时由用例层抛出，由路由层映射为 404。"""
 
 
+class InvalidSignalCorrection(ValueError):
+    """更正超出当前场次或没有可继续办理的内容。"""
+
+
 class InvalidMediaIdError(ValueError):
     """传入的临时中转媒体编号格式非法时抛出，由路由层映射为 400。"""
 
@@ -600,6 +604,24 @@ class SessionUseCases:
                 if candidate and not is_valid_media_id(candidate):
                     raise InvalidMediaIdError("非法的 media_id 格式")
                 clean_media = candidate
+            correction = None
+            if payload.corrected_content is not None:
+                session = self._sessions_repo.get_checkout(conn, checkout_id)
+                correction = sanitize_for_model(payload.corrected_content.strip(), known_ext_ids)
+                if (
+                    session is None
+                    or not session.active
+                    or existing.direction != "to_live"
+                    or existing.visibility == "private"
+                    or existing.kind not in ("action", "note")
+                    or existing.status in ("deferred", "expired")
+                    or payload.status != "accepted"
+                    or payload.mark_notified
+                    or not correction
+                ):
+                    raise InvalidSignalCorrection("仅可更正本场仍需办理的便条，须明确剩余工作并恢复办理中状态")
+                # 收件人已更正，先前的截图不能证明这次已经交付。
+                clean_media = ""
             updated = self._signals_repo.update_signal(
                 conn,
                 signal_id,
@@ -607,10 +629,19 @@ class SessionUseCases:
                 reply_note=clean_note,
                 media_id=clean_media,
                 mark_notified=payload.mark_notified,
+                corrected_content=correction,
             )
             assert updated is not None
             # 完成一项行动请求后顺手写入场次实时进展，方便群聊侧第一时间知情
-            if payload.status == "done":
+            if correction and existing.status == "done":
+                self._sessions_repo.append_live_highlight(
+                    conn,
+                    checkout_id=checkout_id,
+                    highlight="",
+                    superseded=(existing.reply_note or f"已完成：{existing.content}")[:160],
+                )
+            # QQ 侧的发送确认只证明图片发出，不是另一条游戏进展。
+            if payload.status == "done" and updated.direction == "to_live":
                 hl_text = clean_note or f"已完成：{updated.content}"
                 self._sessions_repo.append_live_highlight(conn, checkout_id=checkout_id, highlight=hl_text[:160])
             sse_event: Optional[Dict[str, Any]] = None
@@ -929,7 +960,8 @@ class SessionUseCases:
                     note_text = sig.reply_note or "上场直播结束前未及办完，留待下场继续"
                     resolved_pid = self._identity.resolve_target_person_id_sync(
                         conn,
-                        text=f"{sig.content}\n{sig.requester}\n{note_text}",
+                        # 更正过对象的事项只按剩余工作找人。原请求者可能只是代问。
+                        text=sig.content if sig.corrected else f"{sig.content}\n{sig.requester}\n{note_text}",
                     )
                     self._anchors_repo.create(
                         conn,

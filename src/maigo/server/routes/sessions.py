@@ -41,6 +41,7 @@ from maigo.core.sessions import (
     EVENT_BRIEF_UPDATED,
     EVENT_PRESENCE_UPDATED,
     InvalidMediaIdError,
+    InvalidSignalCorrection,
     SessionNotFoundError,
     SessionSignalNotFoundError,
     SessionUseCases,
@@ -417,8 +418,11 @@ async def patch_session_signal(
                 reply_note=payload.reply_note,
                 media_id=payload.media_id,
                 mark_notified=payload.mark_notified,
+                corrected_content=payload.corrected_content,
             ),
         )
+    except InvalidSignalCorrection as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
     except SessionSignalNotFoundError:
         raise HTTPException(status_code=404, detail=f"场次实时信令不存在: {signal_id}") from None
     except InvalidMediaIdError as exc:

@@ -246,6 +246,7 @@ class SessionSignalRow:
     created_at_ms: int
     updated_at_ms: int
     media_id: str = ""
+    corrected: bool = False
 
 
 @dataclass(frozen=True)
@@ -608,6 +609,7 @@ class SignalPatchInput:
     reply_note: Optional[str] = None
     media_id: Optional[str] = None
     mark_notified: bool = False
+    corrected_content: Optional[str] = None
 
 
 @dataclass(frozen=True)

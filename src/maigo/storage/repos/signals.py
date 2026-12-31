@@ -21,7 +21,8 @@ def _row_to_signal(row: sqlite3.Row) -> SessionSignalRow:
         target_scope=str(row["target_scope"]),
         visibility=str(row["visibility"]),
         requester=str(row["requester"]),
-        content=str(row["content"]),
+        content=str(row["corrected_content"] or row["content"]),
+        corrected=bool(row["corrected_content"]),
         media_id=str(row["media_id"]) if "media_id" in row.keys() and row["media_id"] is not None else "",
         reply_back=bool(row["reply_back"]),
         status=str(row["status"]),
@@ -189,6 +190,7 @@ class SessionSignalRepo:
         reply_note: Optional[str] = None,
         media_id: Optional[str] = None,
         mark_notified: bool = False,
+        corrected_content: Optional[str] = None,
     ) -> Optional[SessionSignalRow]:
         """推进信令状态、记录回执说明与附带凭证图或标记常驻端已完成外发通知。"""
         existing = self.get_signal(conn, signal_id)
@@ -202,10 +204,11 @@ class SessionSignalRepo:
         conn.execute(
             """
             UPDATE session_signals
-            SET status = ?, reply_note = ?, media_id = ?, notified_at_ms = ?, updated_at_ms = ?
+            SET status = ?, reply_note = ?, media_id = ?, notified_at_ms = ?, updated_at_ms = ?,
+                corrected_content = COALESCE(?, corrected_content)
             WHERE id = ?
             """,
-            (new_status, new_note, new_media, new_notified, now, int(signal_id)),
+            (new_status, new_note, new_media, new_notified, now, corrected_content, int(signal_id)),
         )
         return self.get_signal(conn, signal_id)
 

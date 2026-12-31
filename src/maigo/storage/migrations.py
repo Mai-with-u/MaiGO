@@ -593,6 +593,12 @@ def _migrate_v11(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _migrate_v12(conn: sqlite3.Connection) -> None:
+    """保留便条原文，独立保存已核实的剩余事项，避免进度回执覆盖更正。"""
+    if "corrected_content" not in _column_names(conn, "session_signals"):
+        conn.execute("ALTER TABLE session_signals ADD COLUMN corrected_content TEXT NOT NULL DEFAULT ''")
+
+
 MIGRATIONS: List[Tuple[int, MigrationFn]] = [
     (1, _migrate_v1),
     (2, _migrate_v2),
@@ -605,6 +611,7 @@ MIGRATIONS: List[Tuple[int, MigrationFn]] = [
     (9, _migrate_v9),
     (10, _migrate_v10),
     (11, _migrate_v11),
+    (12, _migrate_v12),
 ]
 
 

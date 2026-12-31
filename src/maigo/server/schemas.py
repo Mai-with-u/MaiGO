@@ -259,6 +259,7 @@ class SessionSignalPatchIn(BaseModel):
 
     status: Optional[Literal["delivered", "accepted", "done", "deferred", "expired"]] = None
     reply_note: Optional[str] = Field(default=None, max_length=600)
+    corrected_content: Optional[str] = Field(default=None, min_length=1, max_length=400)
     media_id: Optional[str] = Field(default=None, max_length=128)
     mark_notified: bool = False
 

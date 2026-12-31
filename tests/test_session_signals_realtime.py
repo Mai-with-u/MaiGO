@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from maigo.config import MaiGOConfig
 from maigo.server.app import create_app
 from maigo.storage import SCHEMA_VERSION, MaiGODatabase
+from maigo.storage.migrations import apply_migrations
 
 
 def _ms(year: int, month: int, day: int, hour: int, minute: int = 0) -> int:
@@ -321,7 +322,7 @@ async def test_v3_to_v4_migration_preserves_sessions_and_adds_signals(tmp_path: 
         return ver, live_json, sig_cnt
 
     ver, live_json, sig_cnt = await db.run(_check)
-    assert ver == SCHEMA_VERSION == 11
+    assert ver == SCHEMA_VERSION == 12
     assert live_json == "{}"
     assert sig_cnt == 0
     await db.close()
@@ -454,6 +455,18 @@ def test_temp_media_transfer_idea_signal_and_photo_receipt(tmp_path: Path) -> No
         # idea 不应混入群聊 live_context 的「答应要办的实时事项」
         assert "装探照灯" not in ctx_view["live_context"]
 
+        # 图片发送确认供原委托核对，不能挤掉直播中的实际游戏进度。
+        post_id = post_res.json()["signal"]["id"]
+        ack = client.patch(
+            f"/api/v1/sessions/{checkout_id}/signals/{post_id}",
+            json={"status": "done", "reply_note": "图片已发送", "mark_notified": True},
+        )
+        assert ack.json()["notified_at_ms"] and ack.json()["reply_note"] == "图片已发送"
+        after = client.get(
+            "/api/v1/views/context", params={"branch_id": "maibot", "target_visibility": "group"}
+        ).json()
+        assert "图片已发送" not in after["live_context"]
+
         # 5. 下播签入：未结案的 idea 绝不转正为 open promise
         clock.advance(30_000)
         ci = client.post(
@@ -544,7 +557,7 @@ async def test_v4_to_v5_migration_preserves_signals_and_enables_idea_media(tmp_p
         return ver, str(old_row[0]), str(old_row[1])
 
     ver, old_content, old_media = await db.run(_verify)
-    assert ver == SCHEMA_VERSION == 11
+    assert ver == SCHEMA_VERSION == 12
     assert old_content == "旧托付事项"
     assert old_media == ""
     await db.close()
@@ -866,3 +879,62 @@ def test_recap_signal_on_live_checkin_only(tmp_path: Path) -> None:
         finally:
             conn.close()
         assert recap_count == 0
+
+
+def test_signal_correction_keeps_original_and_carries_only_remaining_work(tmp_path: Path) -> None:
+    clock = _Clock(_ms(2026, 11, 29, 20))
+    with _build_test_client(tmp_path, clock) as client:
+        checkout = client.post(
+            "/api/v1/sessions/checkout",
+            json={"branch_id": "amaidesu", "kind": "live", "external_session_id": "ep-test", "visibility": "public"},
+        ).json()["checkout_id"]
+        signal = client.post(
+            "/api/v1/sessions/active/signals",
+            json={
+                "direction": "to_live",
+                "source_branch": "maibot",
+                "visibility": "group",
+                "content": "给甲送水",
+                "kind": "action",
+                "requester": "甲",
+            },
+        ).json()["signal"]
+        url = f"/api/v1/sessions/{checkout}/signals/{signal['id']}"
+        assert client.patch(url, json={"status": "done", "reply_note": "给甲了"}).is_success
+        change = {"status": "accepted", "corrected_content": "给乙送水", "reply_note": "收件人有误"}
+        assert client.patch(url, json={**change, "status": "done"}).status_code == 400
+        corrected = client.patch(url, json=change)
+        assert corrected.status_code == 200
+        assert corrected.json()["content"] == "给乙送水"
+        current = client.get(
+            "/api/v1/views/context", params={"branch_id": "maibot", "target_visibility": "group"}
+        ).json()
+        assert "给甲了" not in current["live_context"] and "给乙送水" in current["live_context"]
+        assert not current["pending_outbound_signals"]
+        assert client.patch(url, json={"status": "accepted", "reply_note": "还在路上"}).json()["content"] == "给乙送水"
+        clock.advance(60_000)
+        assert client.post(
+            f"/api/v1/sessions/{checkout}/checkin", json={"ended_at_ms": clock(), "overview": "继续送水"}
+        ).is_success
+        assert client.patch(url, json=change).status_code == 400
+        view = client.get(
+            "/api/v1/views/context", params={"branch_id": "amaidesu", "target_visibility": "public"}
+        ).json()
+        assert [item["content"] for item in view["open_promises"]] == ["给乙送水"]
+    with sqlite3.connect(tmp_path / "realtime.sqlite3") as db:
+        assert db.execute(
+            "SELECT content,corrected_content FROM session_signals WHERE id=?", (signal["id"],)
+        ).fetchone() == ("给甲送水", "给乙送水")
+
+
+def test_signal_correction_v11_upgrade_idempotent() -> None:
+    with sqlite3.connect(":memory:") as db:
+        apply_migrations(db)
+        db.execute("DELETE FROM schema_migrations WHERE version=12")
+        db.execute("ALTER TABLE session_signals DROP COLUMN corrected_content")
+        db.execute(
+            "INSERT INTO session_signals (checkout_id,direction,kind,source_branch,content,created_at_ms,updated_at_ms) VALUES ('demo','to_live','action','maibot','旧事项',1,1)"
+        )
+        assert apply_migrations(db) == apply_migrations(db) == 12
+        assert db.execute("SELECT content,corrected_content FROM session_signals").fetchone() == ("旧事项", "")
+        assert db.execute("SELECT count(*) FROM schema_migrations WHERE version=12").fetchone() == (1,)

@@ -206,16 +206,19 @@ class SessionRepo:
         checkout_id: str,
         highlight: str,
         max_highlights: int = 6,
+        superseded: str = "",
     ) -> Optional[CheckoutSessionRow]:
         """向活跃场次的实时近况追加一条高信号进展（保留最近若干条，不膨胀）。"""
         existing = self.get_checkout(conn, checkout_id)
         clean = highlight.strip()
-        if existing is None or not clean:
+        if existing is None or not (clean or superseded):
             return existing
         status = dict(existing.live_status)
         raw_list = status.get("recent_highlights")
         items: List[str] = [str(x).strip() for x in raw_list if str(x).strip()] if isinstance(raw_list, list) else []
-        if clean not in items:
+        if superseded:
+            items = [item for item in items if item != superseded]
+        if clean and clean not in items:
             items.append(clean)
         status["recent_highlights"] = items[-max(1, int(max_highlights)) :]
         status["updated_at_ms"] = int(self._clock_ms())
