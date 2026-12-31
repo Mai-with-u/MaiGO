@@ -599,6 +599,19 @@ def _migrate_v12(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE session_signals ADD COLUMN corrected_content TEXT NOT NULL DEFAULT ''")
 
 
+def _migrate_v13(conn: sqlite3.Connection) -> None:
+    """仅为新委托保留绑定依据。历史署名不能推断账号。"""
+    columns = _column_names(conn, "session_signals")
+    if "requester_binding_id" not in columns:
+        conn.execute(
+            "ALTER TABLE session_signals ADD COLUMN requester_binding_id INTEGER REFERENCES person_identities(id) ON DELETE SET NULL"
+        )
+    if "requester_person_id" not in columns:
+        conn.execute(
+            "ALTER TABLE session_signals ADD COLUMN requester_person_id INTEGER REFERENCES persons(id) ON DELETE SET NULL"
+        )
+
+
 MIGRATIONS: List[Tuple[int, MigrationFn]] = [
     (1, _migrate_v1),
     (2, _migrate_v2),
@@ -612,6 +625,7 @@ MIGRATIONS: List[Tuple[int, MigrationFn]] = [
     (10, _migrate_v10),
     (11, _migrate_v11),
     (12, _migrate_v12),
+    (13, _migrate_v13),
 ]
 
 

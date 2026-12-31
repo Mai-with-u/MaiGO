@@ -223,6 +223,14 @@ def test_bidirectional_realtime_signal_and_live_status_flow(tmp_path: Path) -> N
         ).json()
         assert "顺手检查仓库北门火把" not in group_ctx["live_context"]
 
+        # 发起人的账号已绑定到具体人物，签入转正时约定会记到此人名下
+        person_id = client.post("/api/v1/dashboard/persons", json={"display_name": "群友乙"}).json()["person"]["id"]
+        bound = client.post(
+            "/api/v1/dashboard/persons/bind",
+            json={"person_id": person_id, "platform": "qq", "external_id": "8100002", "external_name": "群友乙"},
+        )
+        assert bound.status_code == 200
+
         unfin = client.post(
             "/api/v1/sessions/active/signals",
             json={
@@ -232,19 +240,12 @@ def test_bidirectional_realtime_signal_and_live_status_flow(tmp_path: Path) -> N
                 "source_scope": "group:demo-group-1",
                 "visibility": "group",
                 "requester": "群友乙",
+                "requester_actor": {"platform": "qq", "external_id": "8100002", "display_name": "群友乙"},
                 "content": "给西边仓库补一组木板",
             },
         )
         assert unfin.status_code == 200
         unfin_id = unfin.json()["signal"]["id"]
-
-        # 发起人的账号已绑定到具体人物，签入转正时约定会记到此人名下
-        person_id = client.post("/api/v1/dashboard/persons", json={"display_name": "群友乙"}).json()["person"]["id"]
-        bound = client.post(
-            "/api/v1/dashboard/persons/bind",
-            json={"person_id": person_id, "platform": "qq", "external_id": "8100002", "external_name": "群友乙"},
-        )
-        assert bound.status_code == 200
 
         # 9. 下播签入：未完成的行动请求自动转正为待兑现约定
         clock.advance(60_000)
@@ -322,7 +323,7 @@ async def test_v3_to_v4_migration_preserves_sessions_and_adds_signals(tmp_path: 
         return ver, live_json, sig_cnt
 
     ver, live_json, sig_cnt = await db.run(_check)
-    assert ver == SCHEMA_VERSION == 12
+    assert ver == SCHEMA_VERSION == 13
     assert live_json == "{}"
     assert sig_cnt == 0
     await db.close()
@@ -557,7 +558,7 @@ async def test_v4_to_v5_migration_preserves_signals_and_enables_idea_media(tmp_p
         return ver, str(old_row[0]), str(old_row[1])
 
     ver, old_content, old_media = await db.run(_verify)
-    assert ver == SCHEMA_VERSION == 12
+    assert ver == SCHEMA_VERSION == 13
     assert old_content == "旧托付事项"
     assert old_media == ""
     await db.close()
@@ -935,6 +936,147 @@ def test_signal_correction_v11_upgrade_idempotent() -> None:
         db.execute(
             "INSERT INTO session_signals (checkout_id,direction,kind,source_branch,content,created_at_ms,updated_at_ms) VALUES ('demo','to_live','action','maibot','旧事项',1,1)"
         )
-        assert apply_migrations(db) == apply_migrations(db) == 12
+        assert apply_migrations(db) == apply_migrations(db) == 13
         assert db.execute("SELECT content,corrected_content FROM session_signals").fetchone() == ("旧事项", "")
         assert db.execute("SELECT count(*) FROM schema_migrations WHERE version=12").fetchone() == (1,)
+
+
+def test_group_reply_belongs_to_open_note_in_same_session(tmp_path: Path) -> None:
+    """只有当前场次可回复的群聊便条能派生群消息。"""
+    with _build_test_client(tmp_path, _Clock(100000)) as client:
+        co = client.post(
+            "/api/v1/sessions/checkout", json={"branch_id": "live-a", "external_session_id": "demo"}
+        ).json()
+        url = f"/api/v1/sessions/{co['checkout_id']}/signals"
+        origin = {"source_branch": "maibot", "source_scope": "group:alpha", "content": "请回复"}
+
+        def create(**fields: object) -> int:
+            return client.post(url, json={**origin, **fields}).json()["signal"]["id"]
+
+        note = create()
+        reply = {
+            "source_branch": "live-a",
+            "direction": "from_live",
+            "kind": "post",
+            "reply_to_signal_id": note,
+            "reply_back": False,
+            "content": "给你的照片",
+        }
+        for invalid in (
+            {"target_scope": "beta"},
+            {"source_branch": "other"},
+            {"target_branch": "other"},
+            {"reply_to_signal_id": create(reply_back=False)},
+            {"reply_to_signal_id": create(visibility="private")},
+            {"reply_to_signal_id": create(source_scope="stream:x")},
+            {"reply_to_signal_id": 999},
+        ):
+            result = client.post(url, json={**reply, **invalid}).json()
+            assert result["ok"] is False and not result["queued"]
+        row = client.post(url, json=reply).json()["signal"]
+        assert (row["target_branch"], row["target_scope"], row["source_scope"]) == ("maibot", "alpha", f"signal:{note}")
+        assert not client.post(url, json={**reply, "reply_to_signal_id": row["id"]}).json()["ok"]
+        assert client.patch(f"{url}/{note}", json={"status": "done"}).is_success
+        assert not client.post(url, json=reply).json()["ok"]
+
+
+def test_parallel_sessions_require_unambiguous_destination(tmp_path: Path) -> None:
+    with _build_test_client(tmp_path, _Clock(121000)) as client:
+        ids = [
+            client.post("/api/v1/sessions/checkout", json={"branch_id": branch, "external_session_id": branch}).json()[
+                "checkout_id"
+            ]
+            for branch in ("live-a", "live-b")
+        ]
+        data = {"source_branch": "maibot", "content": "帮忙看看", "kind": "note"}
+        url = "/api/v1/sessions/active/signals"
+        assert client.post(url, json=data).json()["reason"] == "ambiguous_session"
+        selected = {**data, "target_branch": "live-a"}
+        assert client.post(url, json=selected).json()["checkout_id"] == ids[0]
+        assert not client.post(f"/api/v1/sessions/{ids[1]}/signals", json=selected).json()["queued"]
+
+
+def test_binding_migration_only_adds_nullable_evidence(tmp_path: Path) -> None:
+    with sqlite3.connect(tmp_path / "upgrade.sqlite") as db:
+        apply_migrations(db)
+        db.execute("DELETE FROM schema_migrations WHERE version=13")
+        for key in ("requester_binding_id", "requester_person_id"):
+            db.execute("ALTER TABLE session_signals DROP COLUMN " + key)
+        db.execute(
+            "INSERT INTO session_signals (checkout_id,direction,kind,source_branch,content,requester,created_at_ms,updated_at_ms) VALUES ('demo','to_live','action','maibot','旧事项','群友甲',1,1)"
+        )
+        assert apply_migrations(db) == apply_migrations(db) == 13
+        assert db.execute(
+            "SELECT content,requester_binding_id,requester_person_id FROM session_signals"
+        ).fetchone() == ("旧事项", None, None)
+        assert db.execute("SELECT count(*) FROM schema_migrations WHERE version=13").fetchone() == (1,)
+
+
+def test_requester_must_have_account_evidence_and_still_match_at_checkin(tmp_path: Path) -> None:
+    clock = _Clock(120000)
+    with _build_test_client(tmp_path, clock) as client:
+        base = "/api/v1"
+
+        def bind(name: str) -> int:
+            pid = client.post(base + "/dashboard/persons", json={"display_name": name}).json()["person"]["id"]
+            assert client.post(
+                base + "/dashboard/persons/bind",
+                json={"person_id": pid, "platform": "qq", "external_id": "8100011", "external_name": name},
+            ).is_success
+            return pid
+
+        pid = bind("松木")
+        url = base + "/sessions/active/signals"
+        note = {"source_branch": "maibot", "source_scope": "group:a", "content": "松木的房子", "requester": "松木"}
+        actor = {"platform": "qq", "external_id": "8100011", "display_name": "松木"}
+        unknown = client.post(url, json=note).json()["promise_id"]
+        bound = client.post(url, json={**note, "requester_actor": actor}).json()["promise_id"]
+        other = client.post(url, json={**note, "source_scope": "group:b"}).json()["promise_id"]
+        assert len({unknown, bound, other}) == 3
+        co = client.post(base + "/sessions/checkout", json={"branch_id": "live", "external_session_id": "demo"}).json()[
+            "checkout_id"
+        ]
+        assert client.post(url, json={**note, "content": "松木来看看"}).is_success
+        linked = client.post(url, json={**note, "requester_actor": actor, "content": "代人询问"}).json()["signal"]
+        assert "8100011" not in str(linked) and "requester_actor" not in linked
+        bind("白桦")
+        assert client.post(
+            f"{base}/sessions/{co}/checkin", json={"ended_at_ms": clock() + 1000, "overview": "本场结束"}
+        ).is_success
+        with sqlite3.connect(tmp_path / "realtime.sqlite3") as db:
+            rows = dict(db.execute("SELECT id,target_person_id FROM persona_anchors WHERE anchor_type='promise'"))
+            assert rows[unknown] is None and rows[bound] == pid and rows[other] is None
+            carried = db.execute(
+                "SELECT content,target_person_id FROM persona_anchors WHERE content IN ('松木来看看','代人询问')"
+            ).fetchall()
+            assert len(carried) == 2 and all(person is None for _, person in carried)
+
+
+def test_unconfirmed_photo_survives_service_restart(tmp_path: Path) -> None:
+    clock = _Clock(1800000000000)
+    with _build_test_client(tmp_path, clock) as client:
+        co = client.post(
+            "/api/v1/sessions/checkout", json={"branch_id": "live-a", "external_session_id": "demo"}
+        ).json()["checkout_id"]
+        url = f"/api/v1/sessions/{co}/signals"
+        note = {"source_branch": "maibot", "source_scope": "group:demo", "content": "拍照片"}
+        a, b = (client.post(url, json=note).json()["signal"]["id"] for _ in range(2))
+        reply = {
+            "source_branch": "live-a",
+            "direction": "from_live",
+            "kind": "post",
+            "reply_to_signal_id": a,
+            "content": "拍完了",
+            "idempotency_key": "photo:demo",
+            "media_id": "1800000000000-abcdef123456.jpg",
+        }
+        post = client.post(url, json=reply).json()["signal"]["id"]
+    with _build_test_client(tmp_path, clock) as client:
+        assert client.post(url, json=reply).json()["signal"]["id"] == post
+        assert not client.post(url, json={**reply, "reply_to_signal_id": b}).json()["queued"]
+        assert client.patch(f"{url}/{a}", json={"status": "done"}).status_code == 409
+        assert client.patch(f"{url}/{b}", json={"status": "done"}).is_success
+        ack = {"status": "done", "mark_notified": True}
+        assert client.patch(f"{url}/{post}", json=ack).status_code == 409
+        assert client.patch(f"{url}/{post}", json={**ack, "reply_note": "图片已发送"}).is_success
+        assert client.patch(f"{url}/{a}", json={"status": "done"}).is_success

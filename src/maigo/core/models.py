@@ -247,6 +247,7 @@ class SessionSignalRow:
     updated_at_ms: int
     media_id: str = ""
     corrected: bool = False
+    requester_person_id: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -598,6 +599,8 @@ class SignalRelayInput:
     reply_back: bool = True
     fallback_to_promise: bool = True
     idempotency_key: str = ""
+    requester_actor: Optional[ActorRef] = None
+    reply_to_signal_id: Optional[int] = None
     explicit_checkout_id: Optional[str] = None
 
 

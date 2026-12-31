@@ -66,6 +66,10 @@ class SessionSignalNotFoundError(Exception):
     """指定的场次实时信令不存在（或不属于该场次）时由用例层抛出，由路由层映射为 404。"""
 
 
+class SignalDeliveryConflict(ValueError):
+    """尚有待发图片或缺失图片发送确认。"""
+
+
 class InvalidSignalCorrection(ValueError):
     """更正超出当前场次或没有可继续办理的内容。"""
 
@@ -276,7 +280,9 @@ class SessionUseCases:
                 if self._topics_repo.mark_consumed(conn, topic_id=seed_id, branch_id=sess.branch_id) is not None:
                     consumed += 1
             # 彩排/游戏场次活跃期间保持 rehearsal 状态，不覆写成 idle，方便其他端区分“正在玩游戏”与离线
-            branch_status = "live" if (sess.active and sess.kind == "live") else ("rehearsal" if sess.active else "idle")
+            branch_status = (
+                "live" if (sess.active and sess.kind == "live") else ("rehearsal" if sess.active else "idle")
+            )
             self._sessions_repo.touch_branch(
                 conn,
                 branch_id=sess.branch_id,
@@ -315,8 +321,7 @@ class SessionUseCases:
                 candidates = [
                     topic
                     for topic in pool
-                    if topic.id > int(payload.last_topic_id)
-                    and topic.source_branch.strip().lower() != sess_branch
+                    if topic.id > int(payload.last_topic_id) and topic.source_branch.strip().lower() != sess_branch
                 ]
                 candidates.sort(key=lambda t: t.id)
                 fresh_topics = [
@@ -351,7 +356,9 @@ class SessionUseCases:
             session_title = sess.title or sess.segment_title
             return sess.branch_id, session_title, consumed, out_signals, fresh_topics, presence_event
 
-        branch_id, session_title, consumed_count, pending_signals, fresh_topics, presence_event = await self._db.run(_op)
+        branch_id, session_title, consumed_count, pending_signals, fresh_topics, presence_event = await self._db.run(
+            _op
+        )
         if branch_id is None:
             raise SessionNotFoundError(checkout_id)
         if presence_event is not None:
@@ -386,16 +393,67 @@ class SessionUseCases:
                     ok=False, live=False, queued=False, reason="empty_content", message="事项内容不能为空"
                 ), None
 
+            # 昵称只供展示。转述者、正文中的角色和群名都不能充当委托人的绑定依据。
+            actor = payload.requester_actor
+            binding = None
+            if (
+                actor
+                and clean_requester
+                and payload.direction == "to_live"
+                and payload.kind == "action"
+                and vis == "group"
+                and payload.source_scope.startswith("group:")
+                and payload.source_scope[6:].strip()
+                and actor.display_name.strip().casefold() == clean_requester.casefold()
+                and not self._persons_repo.is_forgotten_hash(
+                    conn, self._identity.hash_identity(actor.platform, actor.external_id)
+                )
+            ):
+                binding = self._identity.get_identity_sync(conn, platform=actor.platform, external_id=actor.external_id)
             target_sess = None
+            if payload.reply_to_signal_id is not None and (
+                not payload.explicit_checkout_id or payload.direction != "from_live"
+            ):
+                return SignalRelayResult(
+                    ok=False,
+                    live=False,
+                    queued=False,
+                    reason="invalid_reply",
+                    message="原群回复必须指定直播场次和外发方向。",
+                ), None
             if payload.explicit_checkout_id:
                 target_sess = self._sessions_repo.get_checkout(conn, payload.explicit_checkout_id)
                 if target_sess is None:
                     raise SessionNotFoundError(payload.explicit_checkout_id)
             else:
-                for active in self._sessions_repo.list_active_checkouts(conn):
-                    if active.branch_id.strip().lower() != source_branch:
-                        target_sess = active
-                        break
+                # 明确指定接收分支时不能投给别的直播。多个候选场次不能按开播时间猜。
+                candidates = [
+                    s
+                    for s in self._sessions_repo.list_active_checkouts(conn)
+                    if s.branch_id.strip().lower() != source_branch
+                    and (
+                        not payload.target_branch
+                        or s.branch_id.strip().lower() == payload.target_branch.strip().lower()
+                    )
+                ]
+                if len(candidates) > 1:
+                    return SignalRelayResult(
+                        ok=False,
+                        live=True,
+                        queued=False,
+                        reason="ambiguous_session",
+                        message="有多个进行中的场次，请指定接收分支或场次。",
+                    ), None
+                target_sess = candidates[0] if candidates else None
+            if (
+                target_sess
+                and payload.direction == "to_live"
+                and payload.target_branch
+                and target_sess.branch_id.strip().lower() != payload.target_branch.strip().lower()
+            ):
+                return SignalRelayResult(
+                    ok=False, live=True, queued=False, reason="wrong_branch", message="指定分支与场次不符，未转达。"
+                ), None
 
             # 无活跃直播场次时：若为 to_live 行动请求且允许兜底，自动落为正式跨端待兑现约定，绝不静默丢单
             if target_sess is None or not target_sess.active:
@@ -419,18 +477,17 @@ class SessionUseCases:
                             )
                         ],
                     )
-                    # 若已绑定跨端人物（或点名了某人），绑定到对应对象，确保仅向该对象或本人提醒
-                    resolved_pid = self._identity.resolve_target_person_id_sync(
+                    resolved_pid = binding.person_id if binding else None
+                    existing_prom = self._anchors_repo.find_relay_promise(
                         conn,
-                        text=f"{clean_content}\n{clean_requester}",
-                    )
-                    existing_prom = self._anchors_repo.find_by_content(
-                        conn, anchor_type="promise", content=clean_content[:400]
+                        content=clean_content[:400],
+                        branch=source_branch,
+                        scope=payload.source_scope,
+                        visibility=vis,
+                        person_id=resolved_pid,
                     )
                     if existing_prom is not None:
                         prom_id = existing_prom.id
-                        if existing_prom.target_person_id is None and resolved_pid is not None:
-                            self._anchors_repo.update(conn, existing_prom.id, target_person_id=resolved_pid)
                     else:
                         src_eid = ev_res.inserted_ids[0] if ev_res.inserted_ids else None
                         created_prom = self._anchors_repo.create(
@@ -467,6 +524,44 @@ class SessionUseCases:
                     ),
                     None,
                 )
+
+            # 群回复的归属与入队在同一事务内核对，避免客户端缓存过期或借用另一场的便条。
+            origin = payload.source_scope.strip()
+            target = payload.target_scope.strip()
+            destination = payload.target_branch.strip().lower()
+            if payload.reply_to_signal_id is not None:
+                parent = self._signals_repo.get_signal(conn, payload.reply_to_signal_id)
+                session_branch = target_sess.branch_id.strip().lower()
+                if (
+                    not parent
+                    or parent.checkout_id != target_sess.checkout_id
+                    or parent.direction != "to_live"
+                    or not parent.reply_back
+                    or parent.target_branch != session_branch
+                    or source_branch != session_branch
+                    or parent.status not in ("pending", "delivered", "accepted")
+                    or parent.visibility != "group"
+                    or not parent.source_scope.startswith("group:")
+                    or not parent.source_scope[6:].strip()
+                    or payload.kind != "post"
+                    or vis != "group"
+                    or (destination and destination != parent.source_branch)
+                    or (target and target != parent.source_scope[6:].strip())
+                ):
+                    return SignalRelayResult(
+                        ok=False,
+                        live=True,
+                        queued=False,
+                        reason="invalid_reply",
+                        message="请核对当前场次、原群和便条办理状态，未发送。",
+                    ), None
+                origin = f"signal:{parent.id}"
+                target = parent.source_scope[6:].strip()
+                destination = parent.source_branch
+            elif origin.startswith("signal:"):
+                return SignalRelayResult(
+                    ok=False, live=True, queued=False, reason="invalid_reply", message="群回复须提供原便条编号。"
+                ), None
 
             # 温和队列上限：行动请求与轻想法分别限流，互不挤占；idea 离线不落约定、下播也不转正
             if payload.direction == "to_live" and payload.kind == "action":
@@ -512,17 +607,33 @@ class SessionUseCases:
                 direction=payload.direction,
                 kind=payload.kind,
                 source_branch=source_branch,
-                source_scope=payload.source_scope,
-                target_branch=payload.target_branch
-                or (target_sess.branch_id if payload.direction == "to_live" else ""),
-                target_scope=payload.target_scope,
+                source_scope=origin,
+                target_branch=destination or (target_sess.branch_id if payload.direction == "to_live" else ""),
+                target_scope=target,
                 visibility=vis,
                 requester=stored_requester,
+                requester_binding_id=binding.id if binding else None,
+                requester_person_id=binding.person_id if binding else None,
                 content=clean_content,
                 media_id=clean_media,
                 reply_back=effective_reply_back,
                 idempotency_key=payload.idempotency_key,
             )
+            # 重试可更改配文，但不能从别的群、别的委托或另一张图借用成功回执。
+            if not created and (
+                sig_row.source_scope != origin
+                or sig_row.source_branch != source_branch
+                or sig_row.direction != payload.direction
+                or sig_row.target_scope != target
+                or sig_row.media_id != clean_media
+            ):
+                return SignalRelayResult(
+                    ok=False,
+                    live=True,
+                    queued=False,
+                    reason="conflicting_retry",
+                    message="重复请求与原委托或投递内容不符",
+                ), None
             sig_out = self._sanitized_signal_row(sig_row, known_ext_ids)
             sse_data = (
                 {
@@ -593,6 +704,16 @@ class SessionUseCases:
             existing = self._signals_repo.get_signal(conn, signal_id)
             if existing is None or existing.checkout_id != checkout_id:
                 raise SessionSignalNotFoundError(str(signal_id))
+            # 直播端内存重建或多个客户端同时操作时，结单与外发仍须遵守同一先后关系。
+            if (
+                payload.status == "done"
+                and existing.direction == "to_live"
+                and self._signals_repo.has_pending_photo(conn, checkout_id, signal_id)
+            ):
+                raise SignalDeliveryConflict("原群仍有图片等待发送确认，暂不能结单")
+            if existing.direction == "from_live" and existing.source_scope.startswith("signal:") and existing.media_id:
+                if payload.status == "done" and (not payload.mark_notified or payload.reply_note != "图片已发送"):
+                    raise SignalDeliveryConflict("原群图片需要宿主确认发送")
             clean_note = (
                 sanitize_for_model(payload.reply_note.strip(), known_ext_ids)
                 if payload.reply_note is not None
@@ -936,7 +1057,16 @@ class SessionUseCases:
             for sig in unfulfilled:
                 if sig.status != "deferred":
                     self._signals_repo.update_signal(conn, sig.id, status="expired")
-                existing_prom = self._anchors_repo.find_by_content(conn, anchor_type="promise", content=sig.content)
+                # 更正对象或解除绑定后不沿用旧人名，保留原群和事项。
+                resolved_pid = None if sig.corrected else sig.requester_person_id
+                existing_prom = self._anchors_repo.find_relay_promise(
+                    conn,
+                    content=sig.content[:400],
+                    branch=sig.source_branch,
+                    scope=sig.source_scope,
+                    visibility=sig.visibility,
+                    person_id=resolved_pid,
+                )
                 if existing_prom is None:
                     ev_sig = self._events_repo.ingest_batch(
                         conn,
@@ -958,11 +1088,6 @@ class SessionUseCases:
                     )
                     src_eid = ev_sig.inserted_ids[0] if ev_sig.inserted_ids else None
                     note_text = sig.reply_note or "上场直播结束前未及办完，留待下场继续"
-                    resolved_pid = self._identity.resolve_target_person_id_sync(
-                        conn,
-                        # 更正过对象的事项只按剩余工作找人。原请求者可能只是代问。
-                        text=sig.content if sig.corrected else f"{sig.content}\n{sig.requester}\n{note_text}",
-                    )
                     self._anchors_repo.create(
                         conn,
                         anchor_type="promise",

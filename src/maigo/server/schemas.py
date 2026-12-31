@@ -212,6 +212,8 @@ class SessionSignalIn(BaseModel):
     media_id: str = Field(default="", max_length=128)
     reply_back: bool = True
     fallback_to_promise: bool = True
+    requester_actor: Optional[ActorRefIn] = None
+    reply_to_signal_id: Optional[int] = Field(default=None, gt=0, le=9223372036854775807)
     idempotency_key: str = Field(default="", max_length=256)
 
 

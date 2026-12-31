@@ -22,6 +22,7 @@ from maigo.core.interactions import (
     note_interaction,
 )
 from maigo.core.models import (
+    ActorRef,
     CheckinArchiveLine,
     CheckinInput,
     CheckinInteraction,
@@ -44,6 +45,7 @@ from maigo.core.sessions import (
     InvalidSignalCorrection,
     SessionNotFoundError,
     SessionSignalNotFoundError,
+    SignalDeliveryConflict,
     SessionUseCases,
 )
 from maigo.core.privacy import branch_label
@@ -321,6 +323,8 @@ def _signal_input_to_case(payload: SessionSignalIn, explicit_checkout_id: Option
         fallback_to_promise=payload.fallback_to_promise,
         idempotency_key=payload.idempotency_key,
         explicit_checkout_id=explicit_checkout_id,
+        reply_to_signal_id=payload.reply_to_signal_id,
+        requester_actor=ActorRef(**payload.requester_actor.model_dump()) if payload.requester_actor else None,
     )
 
 
@@ -421,6 +425,8 @@ async def patch_session_signal(
                 corrected_content=payload.corrected_content,
             ),
         )
+    except SignalDeliveryConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     except InvalidSignalCorrection as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     except SessionSignalNotFoundError:

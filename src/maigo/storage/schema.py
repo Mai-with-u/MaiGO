@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION: int = 12
+SCHEMA_VERSION: int = 13
 
 EXPECTED_TABLES: tuple[str, ...] = (
     "schema_migrations",
@@ -426,6 +426,8 @@ CREATE TABLE IF NOT EXISTS session_signals (
     ),
     reply_note TEXT NOT NULL DEFAULT '',
     corrected_content TEXT NOT NULL DEFAULT '',
+    requester_binding_id INTEGER REFERENCES person_identities(id) ON DELETE SET NULL,
+    requester_person_id INTEGER REFERENCES persons(id) ON DELETE SET NULL,
     idempotency_key TEXT NOT NULL DEFAULT '',
     notified_at_ms INTEGER,
     created_at_ms INTEGER NOT NULL,

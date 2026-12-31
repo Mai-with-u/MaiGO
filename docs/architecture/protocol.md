@@ -105,8 +105,10 @@ sequenceDiagram
 4. 场次双向实时信令（`session_signals`）与临时媒体中转（`/api/v1/media`）：
    - `POST /api/v1/media` / `GET /api/v1/media/{media_id}`：短期跨端图片中转（仅限 JPEG/PNG，单张默认上限 512KB，落盘至独立 `data/media/` 目录，不进 SQLite 主库与稳定背景，后台空闲维护按 TTL 自动过期清理）。留言附图不走这条过期清理，见 3.4。
    - `POST /api/v1/sessions/active/signals` / `POST /api/v1/sessions/{checkout_id}/signals`：常驻端向当前活跃场次投递 `to_live` 行动请求（`kind="action"`，无活跃场次时可自动落为待兑现约定）或轻量点子（`kind="idea"`，不占行动上限、离线不落约定、下播不转正），或直播端投递 `from_live` 主动群发/晒图（支持附带可选 `media_id`）；正式直播签入时会随签入事务自动生成一条 `from_live` 下播小结（`kind="recap"`，拼装场次时长、本场纪要与转正留单，供常驻端发群转述，`sessions.recap_enabled` 可关闭）；写入后立即通过 SSE 广播 `session_signal`。
+   - 群聊端只有在明确指出委托人、当前群内近期同名发言账号唯一时，才附带 `requester_actor` 供服务端查绑定。服务端不在便条响应中返回账号。离线和下播留单只凭有效绑定做个人提醒，更正过对象的便条保留事项和群来源。
    - 回复群聊委托时，直播端用本场便条的来源群标识指定发往 QQ 的消息，按图片分别投递。入队只代表 MaiGO 收件。QQ 插件通过白名单核对目标，确认图片发出后回写 `done`、`mark_notified=true` 与 `reply_note="图片已发送"`，图片失败回写 `expired`。直播端查询同场、同消息、同目标与同图片的回执。纯文字请求获宿主受理不能证明图片发送成功。
    - 直播端核实收件人或交付记录有误时，在状态更新中同时传 `status="accepted"` 与 `corrected_content`，写清仍需办理的事项。只对活跃场次未撤回的行动和便条生效。服务端保留原文，清除旧交付图，后续查询与下播转约定采用更正后的内容。已通知过的原群不会因更正重复收信。
+   - 回复群聊委托时在指定场次的外发请求中传 `reply_to_signal_id`。服务端按该场仍可回复的原便条确定目标分支与群，拒绝冲突目标，在外发记录的 `source_scope` 保存 `signal:原便条编号`。主动分享不填此字段。
    - `GET /api/v1/sessions/{checkout_id}/signals`：按 `direction`、`after_id`、`statuses` 增量拉取脱敏信令列表。
    - `PATCH /api/v1/sessions/{checkout_id}/signals/{signal_id}`：推进信令状态（`delivered` / `accepted` / `done` / `deferred` / `expired`）、写入 `reply_note`、附带可选凭证图 `media_id` 或标记 `mark_notified=true`；状态进入 `accepted` / `done` / `deferred` 时通过 SSE 广播 `signal_updated`，直播端办完收到的事项时写入场次实时进展。
 

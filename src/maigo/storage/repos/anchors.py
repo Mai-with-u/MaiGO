@@ -122,6 +122,28 @@ class PersonaAnchorRepo:
         row = conn.execute("SELECT * FROM persona_anchors WHERE id = ?", (int(anchor_id),)).fetchone()
         return _row_to_anchor(row) if row is not None else None
 
+    def find_relay_promise(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        content: str,
+        branch: str,
+        scope: str,
+        visibility: str,
+        person_id: Optional[int],
+    ) -> Optional[PersonaAnchorRow]:
+        """不同群或不同委托人的同文请求不能相互覆盖。"""
+        row = conn.execute(
+            """
+            SELECT a.* FROM persona_anchors a JOIN experience_events e ON e.id=a.source_event_id
+            WHERE a.anchor_type='promise' AND a.status IN ('active','open') AND a.content=?
+              AND a.branch_id=? AND e.context_scope=? AND a.visibility=? AND a.target_person_id IS ?
+            ORDER BY a.id DESC LIMIT 1
+        """,
+            (content, branch, scope, visibility, person_id),
+        ).fetchone()
+        return _row_to_anchor(row) if row else None
+
     def find_by_content(
         self,
         conn: sqlite3.Connection,

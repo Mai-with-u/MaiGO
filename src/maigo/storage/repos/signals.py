@@ -23,6 +23,7 @@ def _row_to_signal(row: sqlite3.Row) -> SessionSignalRow:
         requester=str(row["requester"]),
         content=str(row["corrected_content"] or row["content"]),
         corrected=bool(row["corrected_content"]),
+        requester_person_id=row["verified_person"] if "verified_person" in row.keys() else None,
         media_id=str(row["media_id"]) if "media_id" in row.keys() and row["media_id"] is not None else "",
         reply_back=bool(row["reply_back"]),
         status=str(row["status"]),
@@ -58,6 +59,8 @@ class SessionSignalRepo:
         target_scope: str = "",
         visibility: str = "group",
         requester: str = "",
+        requester_binding_id: Optional[int] = None,
+        requester_person_id: Optional[int] = None,
         media_id: str = "",
         reply_back: bool = True,
         idempotency_key: str = "",
@@ -84,8 +87,8 @@ class SessionSignalRepo:
                 checkout_id, direction, kind, source_branch, source_scope,
                 target_branch, target_scope, visibility, requester, content, media_id,
                 reply_back, status, reply_note, idempotency_key, notified_at_ms,
-                created_at_ms, updated_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, NULL, ?, ?)
+                created_at_ms, updated_at_ms, requester_binding_id, requester_person_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, NULL, ?, ?, ?, ?)
             """,
             (
                 checkout_id,
@@ -103,6 +106,8 @@ class SessionSignalRepo:
                 clean_idem,
                 now,
                 now,
+                requester_binding_id,
+                requester_person_id,
             ),
         )
         assert cur.lastrowid is not None
@@ -144,7 +149,7 @@ class SessionSignalRepo:
         rows = conn.execute(
             f"""
             SELECT * FROM session_signals
-            WHERE {' AND '.join(clauses)}
+            WHERE {" AND ".join(clauses)}
             ORDER BY id ASC
             LIMIT ?
             """,
@@ -212,6 +217,20 @@ class SessionSignalRepo:
         )
         return self.get_signal(conn, signal_id)
 
+    def has_pending_photo(self, conn: sqlite3.Connection, checkout_id: str, note_id: int) -> bool:
+        """即便直播端重启，数据库里的原便条编号仍能找回等待外发的截图。"""
+        return (
+            conn.execute(
+                """
+            SELECT 1 FROM session_signals
+            WHERE checkout_id=? AND direction='from_live' AND source_scope=?
+              AND media_id<>'' AND status='pending' LIMIT 1
+        """,
+                (checkout_id, f"signal:{note_id}"),
+            ).fetchone()
+            is not None
+        )
+
     def count_active_actions(self, conn: sqlite3.Connection, *, checkout_id: str) -> int:
         """统计指定活跃场次下尚未结案的 ``to_live`` 行动类事项数（用于温和防刷屏护栏）。"""
         row = conn.execute(
@@ -240,10 +259,11 @@ class SessionSignalRepo:
         """列出下播时仍未完成的 ``to_live`` 行动事项，供签入时自动转正为跨端待兑现约定。"""
         rows = conn.execute(
             """
-            SELECT * FROM session_signals
-            WHERE checkout_id = ? AND direction = 'to_live' AND kind = 'action'
-              AND status IN ('pending', 'delivered', 'accepted', 'deferred')
-            ORDER BY id ASC
+            SELECT s.*, b.person_id AS verified_person FROM session_signals s
+            LEFT JOIN person_identities b ON b.id = s.requester_binding_id AND b.person_id = s.requester_person_id
+            WHERE s.checkout_id = ? AND s.direction = 'to_live' AND s.kind = 'action'
+              AND s.status IN ('pending', 'delivered', 'accepted', 'deferred')
+            ORDER BY s.id ASC
             """,
             (checkout_id,),
         ).fetchall()
