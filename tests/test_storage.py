@@ -482,3 +482,124 @@ async def test_legacy_db_migrates_source_group_column_and_keeps_rows(tmp_path: P
 
     await db.run(_verify)
     await db.close()
+
+
+async def test_legacy_v11_db_applies_v12_to_v15_chain(tmp_path: Path) -> None:
+    """校验停在 v11 的旧库一次跑完 v12→v15 迁移链。
+
+    v12 补便条更正列、v13 补委托绑定列、v14 补约定来源群列、v15 补内部话题列，
+    四列全部到位且存量行拿到旧行为默认值；账本每个版本恰一行，重跑幂等。
+    """
+    clock = FakeClock()
+    db_file = tmp_path / "legacy_chain.sqlite3"
+    raw_conn = sqlite3.connect(db_file)
+    raw_conn.executescript(
+        """
+        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);
+        INSERT INTO schema_migrations (version, applied_at_ms) VALUES
+            (1, 1000), (2, 1000), (3, 1000), (4, 1000), (5, 1000),
+            (6, 1000), (7, 1000), (8, 1000), (9, 1000), (10, 1000), (11, 1000);
+        CREATE TABLE session_signals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            checkout_id TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            source_branch TEXT NOT NULL,
+            source_scope TEXT NOT NULL DEFAULT '',
+            target_branch TEXT NOT NULL DEFAULT '',
+            target_scope TEXT NOT NULL DEFAULT '',
+            visibility TEXT NOT NULL DEFAULT 'group',
+            requester TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL,
+            media_id TEXT NOT NULL DEFAULT '',
+            reply_back INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL DEFAULT 'pending',
+            reply_note TEXT NOT NULL DEFAULT '',
+            idempotency_key TEXT NOT NULL DEFAULT '',
+            notified_at_ms INTEGER,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE persona_anchors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            anchor_type TEXT NOT NULL,
+            content TEXT NOT NULL,
+            verbatim TEXT NOT NULL DEFAULT '',
+            source_event_id INTEGER,
+            branch_id TEXT NOT NULL,
+            visibility TEXT NOT NULL DEFAULT 'public',
+            save_id TEXT,
+            target_person_id INTEGER,
+            status TEXT NOT NULL,
+            superseded_by_id INTEGER,
+            note TEXT NOT NULL DEFAULT '',
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE topic_seeds (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            reaction TEXT NOT NULL DEFAULT '',
+            source_branch TEXT NOT NULL,
+            source_event_id INTEGER,
+            visibility TEXT NOT NULL DEFAULT 'public',
+            consumed_branches_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'active',
+            scope_type TEXT NOT NULL DEFAULT 'world',
+            epistemic TEXT NOT NULL DEFAULT 'confirmed',
+            event_date TEXT,
+            event_end_date TEXT,
+            event_time_label TEXT NOT NULL DEFAULT '',
+            origin_scope TEXT NOT NULL DEFAULT '',
+            source_platform TEXT NOT NULL DEFAULT '',
+            source_url TEXT NOT NULL DEFAULT '',
+            source_author TEXT NOT NULL DEFAULT '',
+            subject_person_id INTEGER,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            cross_branch_allowed INTEGER NOT NULL DEFAULT 1,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            expires_at_ms INTEGER NOT NULL
+        );
+        INSERT INTO session_signals (checkout_id, direction, kind, source_branch, content, created_at_ms, updated_at_ms)
+        VALUES ('demo-checkout', 'to_live', 'note', 'maibot', '帮忙核对一下回放时间', 10000, 10000);
+        INSERT INTO persona_anchors (anchor_type, content, verbatim, branch_id, visibility, status, created_at_ms, updated_at_ms)
+        VALUES ('promise', '答应下次直播补发照片', '下次一定补发', 'maibot', 'group', 'open', 10000, 10000);
+        INSERT INTO topic_seeds (title, summary, source_branch, created_at_ms, updated_at_ms, expires_at_ms)
+        VALUES ('周末直播时间调整', '和观众商量改到晚上八点开播', 'maibot', 10000, 10000, 9999999);
+        """
+    )
+    raw_conn.commit()
+    raw_conn.close()
+
+    db = MaiGODatabase(db_file, clock_ms=clock)
+    await db.initialize()
+
+    def _verify(conn: sqlite3.Connection) -> None:
+        # 迁移链推进到当前版本，账本无重号无缺号，重跑幂等
+        assert apply_migrations(conn, clock_ms=clock) == SCHEMA_VERSION == 15
+        versions = [int(row[0]) for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version ASC")]
+        assert versions == list(range(1, 16))
+
+        sig_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(session_signals)")}
+        assert {"corrected_content", "requester_binding_id", "requester_person_id"} <= sig_cols
+        anchor_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(persona_anchors)")}
+        assert "source_group" in anchor_cols
+        topic_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(topic_seeds)")}
+        assert "internal" in topic_cols
+
+        # 存量行无损保留，新列拿到旧行为默认值
+        sig = tuple(
+            conn.execute(
+                "SELECT content, corrected_content, requester_binding_id, requester_person_id FROM session_signals"
+            ).fetchone()
+        )
+        assert sig == ("帮忙核对一下回放时间", "", None, None)
+        anchor = tuple(conn.execute("SELECT content, source_group FROM persona_anchors").fetchone())
+        assert anchor == ("答应下次直播补发照片", "")
+        topic = tuple(conn.execute("SELECT title, internal FROM topic_seeds").fetchone())
+        assert topic == ("周末直播时间调整", 0)
+
+    await db.run(_verify)
+    await db.close()

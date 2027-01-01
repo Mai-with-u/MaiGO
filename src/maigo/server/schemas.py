@@ -104,6 +104,8 @@ class TopicProjectionOut(BaseModel):
     tags: List[str] = Field(default_factory=list)
     cross_branch_allowed: bool = True
     perspective_hint: str = ""
+    # 内部话题：谈论麦麦自己的直播系统与其运营，直播端签出后据此跳过、不在直播间播报
+    internal: bool = False
 
 
 def to_topic_projection_out(item: "TopicProjection") -> TopicProjectionOut:
@@ -128,6 +130,7 @@ def to_topic_projection_out(item: "TopicProjection") -> TopicProjectionOut:
         tags=list(item.tags),
         cross_branch_allowed=item.cross_branch_allowed,
         perspective_hint=item.perspective_hint,
+        internal=item.internal,
     )
 
 

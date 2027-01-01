@@ -184,6 +184,7 @@ def _row_to_topic(row: sqlite3.Row) -> TopicSeedRow:
         ),
         tags=[str(x) for x in raw_tags if str(x).strip()],
         cross_branch_allowed=bool(int(row["cross_branch_allowed"])) if "cross_branch_allowed" in keys else True,
+        internal=bool(int(row["internal"])) if "internal" in keys else False,
     )
 
 
@@ -217,6 +218,7 @@ class TopicSeedRepo:
         subject_person_id: Optional[int] = None,
         tags: Optional[Sequence[str]] = None,
         cross_branch_allowed: Optional[bool] = None,
+        internal: bool = False,
     ) -> TopicSeedRow:
         """创建一条新的见闻或待聊话题；关联相同源事件时幂等复用已有行。"""
         if source_event_id is not None:
@@ -262,9 +264,9 @@ class TopicSeedRepo:
                 visibility, consumed_branches_json, status,
                 scope_type, epistemic, event_date, event_end_date, event_time_label,
                 origin_scope, source_platform, source_url, source_author,
-                subject_person_id, tags_json, cross_branch_allowed,
+                subject_person_id, tags_json, cross_branch_allowed, internal,
                 created_at_ms, updated_at_ms, expires_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 title.strip(),
@@ -286,6 +288,7 @@ class TopicSeedRepo:
                 int(subject_person_id) if subject_person_id is not None else None,
                 json.dumps(clean_tag_list, ensure_ascii=False),
                 1 if eff_cross else 0,
+                1 if internal else 0,
                 now,
                 now,
                 int(expires_at_ms),

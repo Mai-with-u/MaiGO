@@ -123,6 +123,8 @@ class TopicProjection:
     tags: List[str] = field(default_factory=list)
     cross_branch_allowed: bool = True
     perspective_hint: str = ""
+    # 内部话题：谈论麦麦自己的直播系统与其运营，直播端签出后据此跳过、不在直播间播报
+    internal: bool = False
 
 
 @dataclass(frozen=True)
@@ -927,6 +929,7 @@ class ViewProjector:
             tags=[sanitize_for_model(t, all_ext_ids) for t in item.tags if t.strip()],
             cross_branch_allowed=item.cross_branch_allowed,
             perspective_hint=format_sighting_perspective_hint(item),
+            internal=item.internal,
         )
 
     def _to_topic_projection(

@@ -250,6 +250,8 @@ class TopicCandidate:
     source_author: str = ""
     tags: Tuple[str, ...] = ()
     cross_branch_allowed: Optional[bool] = None
+    # 内部话题：谈论麦麦自己的直播系统与其运营的条目，直播端签出后据此跳过、不在直播间外扬
+    internal: bool = False
 
 
 @dataclass(frozen=True)
@@ -387,6 +389,7 @@ class OpenAISynthesisClient:
             "- scope_type: 'world'（B站/X/RSS 公开新闻与热梗，或群友转发的公共消息）、'peer'（群友个人私事与近况，如明天可能去医院）、'self'（麦麦自身经历衍生谈资）；\n"
             "- epistemic: 'confirmed'（官方公告或明确事实）、'tentative'（群友口述/尚未确定/可能发生）、'rumor'（小道消息/吃瓜传闻/未证实）；\n"
             "- event_date / event_end_date: 若见闻提到具体发生日期（过去或未来，如演唱会日期、群友去医院日期），必须换算为绝对 YYYY-MM-DD，否则 null；\n"
+            "- internal: 该话题是否在谈论麦麦自己的直播系统与其运营——包括直播所用程序的版本更新与功能变化、功能开关与配置调整、直播解说方式的改进讨论、语音合成与字幕等内部工作机制、内部流程与运营安排；谈论这些内容时填 true，聊外界新闻、群友近况、游戏内容等对外谈资时一律填 false；\n"
             "- tags: 提取 1~4 个简短主题词（如乐队名、游戏名、模组名），用于兴趣热度积累（小道传闻可留空）。\n"
             f"{game_host_rule}"
             f"当前已有观点（仅作去重与演化对照，如有明确改变可填 supersedes_id，严禁当成本时段新事件写进日记）：\n{stance_hint}\n"
@@ -401,7 +404,7 @@ class OpenAISynthesisClient:
             '"topics": [{"title": "...", "summary": "...", "reaction": "...", "source_event_id": 1, '
             '"scope_type": "world|peer|self", "epistemic": "confirmed|tentative|rumor", '
             '"event_date": "YYYY-MM-DD或null", "event_end_date": null, "event_time_label": "", '
-            '"source_author": "", "tags": ["标签1"]}], '
+            '"source_author": "", "internal": false, "tags": ["标签1"]}], '
             '"arcs": [{"title": "...", "summary": "...", "public_summary": "...", "status": "active|paused|completed", "save_id": null, "mood_hint": "...", "source_event_id": 1}]}\n'
             "硬约束：anchors 只能从 actor_role=self 的事件提取，严禁把 peer 的话或整段多轮群聊记录当成自己的观点或约定；"
             "arcs 如属上方已有主线的推进或完结，必须原样沿用已有标题并在结束时将 status 设为 completed，不要换词另建重复主线；"
@@ -455,6 +458,12 @@ class OpenAISynthesisClient:
                     event_end_date=str(t["event_end_date"]).strip() if t.get("event_end_date") else None,
                     event_time_label=str(t.get("event_time_label") or "").strip(),
                     source_author=str(t.get("source_author") or "").strip(),
+                    # 内部话题主判在模型标记；is_meta_dev_discussion 只覆盖开发协作类元讨论的确定性兜底，
+                    # 防止模型漏标纯代码/调试/运维词汇的条目
+                    internal=(
+                        bool(t.get("internal", False))
+                        or is_meta_dev_discussion(f"{t.get('title', '')} {t.get('summary', '')}")
+                    ),
                     tags=tuple(str(x).strip() for x in (t.get("tags") or []) if str(x).strip())[:6],
                 )
                 for t in (data.get("topics") or [])
@@ -799,6 +808,12 @@ def _extract_rule_topics(
     raw_cross = meta.get("cross_branch_allowed")
     cross_allowed = bool(raw_cross) if isinstance(raw_cross, bool) else None
 
+    # 内部话题判定：采集端显式 internal 标记优先；无标记时按开发协作类元讨论规则兜底
+    raw_internal = meta.get("internal")
+    internal = (
+        bool(raw_internal) if isinstance(raw_internal, bool) else is_meta_dev_discussion(f"{raw_title} {summary}")
+    )
+
     out.append(
         TopicCandidate(
             title=clean_title or "今日见闻",
@@ -816,6 +831,7 @@ def _extract_rule_topics(
             source_author=str(meta.get("source_author") or meta.get("author") or "").strip(),
             tags=tags,
             cross_branch_allowed=cross_allowed,
+            internal=internal,
         )
     )
 

@@ -661,6 +661,7 @@ class ChronicleSynthesizer:
                 subject_person_id=subject_pid,
                 tags=eff_tags,
                 cross_branch_allowed=eff_cross,
+                internal=tcand.internal,
             )
             if before_exists is None:
                 created_topics += 1

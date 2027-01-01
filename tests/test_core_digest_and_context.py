@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1604,3 +1605,276 @@ def test_matching_requires_actual_subject_or_source() -> None:
     assert check(topic, "我看了 https://example.invalid/watch/blue?from=sample")
     assert not check(topic, "看 https://example.invalid/watch/blueberry")
     assert check(topic, "自动化车间演示与设备选型讲得挺好")
+
+
+async def test_internal_topic_llm_parsing_and_rule_draft_fallback(tmp_path, monkeypatch) -> None:
+    """验证内部话题标记：整理提示带判定规则、LLM 解析走标记主判加元讨论兜底、规则路径显式标记优先。"""
+    clock = MutableClock(_ms(2026, 12, 10, 10, 0))
+    db = MaiGODatabase(tmp_path / "internal_parse.sqlite3", clock_ms=clock)
+    await db.initialize()
+    event_repo = ExperienceEventRepo(clock_ms=clock)
+
+    def _seed(conn: sqlite3.Connection) -> list[int]:
+        res = event_repo.ingest_batch(
+            conn,
+            [
+                NewExperienceEvent(
+                    idempotency_key="tag-live-1",
+                    branch_id="amaidesu",
+                    occurred_at_ms=_ms(2026, 12, 10, 9, 50),
+                    kind="speech",
+                    actor_role="self",
+                    visibility="public",
+                    summary="和观众讨论要不要把直播解说方式改成聊天流",
+                ),
+                NewExperienceEvent(
+                    idempotency_key="tag-dev-1",
+                    branch_id="maibot",
+                    occurred_at_ms=_ms(2026, 12, 10, 9, 55),
+                    kind="speech",
+                    actor_role="self",
+                    visibility="group",
+                    summary="在群里说今天上午改代码合入了歌单脚本",
+                    reaction="总算改完了",
+                ),
+                NewExperienceEvent(
+                    idempotency_key="tag-news-1",
+                    branch_id="bilibili_ops",
+                    occurred_at_ms=_ms(2026, 12, 10, 9, 58),
+                    kind="browsed",
+                    actor_role="self",
+                    visibility="public",
+                    summary="看到新款显卡正式发售",
+                ),
+                NewExperienceEvent(
+                    idempotency_key="tag-meta-1",
+                    branch_id="amaidesu",
+                    occurred_at_ms=_ms(2026, 12, 10, 9, 59),
+                    kind="browsed",
+                    actor_role="self",
+                    visibility="public",
+                    summary="整理今天直播间的运营安排",
+                    metadata={"internal": True},
+                ),
+            ],
+        )
+        return list(res.inserted_ids)
+
+    ev_ids = await db.run(_seed)
+    rows = []
+    for eid in ev_ids:
+        row = await db.run(lambda c, i=eid: event_repo.get_by_id(c, i))
+        assert row is not None
+        rows.append(row)
+
+    # 1. 真实 OpenAISynthesisClient：提示包含内部话题判定规则，解析后标记主判生效
+    captured_prompts: list[str] = []
+
+    class _FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, object]:
+            content = json.dumps(
+                {
+                    "body": "12月10日上午聊了直播安排。",
+                    "public_body": "12月10日上午聊了直播安排。",
+                    "group_body": "12月10日上午聊了直播安排。",
+                    "anchors": [],
+                    "arcs": [],
+                    "topics": [
+                        {
+                            "title": "直播解说方式讨论",
+                            "summary": "要不要把解说改成聊天流",
+                            "reaction": "",
+                            "source_event_id": ev_ids[0],
+                            "scope_type": "self",
+                            "internal": True,
+                        },
+                        {
+                            # 模型漏标 internal，标题命中开发元讨论规则，由兜底置 true
+                            "title": "上午改代码合入主线",
+                            "summary": "改了歌单脚本并合入主线",
+                            "reaction": "",
+                            "source_event_id": ev_ids[1],
+                            "scope_type": "self",
+                        },
+                        {
+                            "title": "新款显卡发售",
+                            "summary": "看到新款显卡正式发售",
+                            "reaction": "",
+                            "source_event_id": ev_ids[2],
+                            "scope_type": "world",
+                            "internal": False,
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            )
+            return {"choices": [{"message": {"content": content}}]}
+
+    async def _fake_post(self, url, *, headers=None, json=None):
+        del self, url, headers
+        if isinstance(json, dict):
+            msgs = json.get("messages") or []
+            if msgs and isinstance(msgs[0], dict):
+                captured_prompts.append(str(msgs[0].get("content") or ""))
+        return _FakeResp()
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post)
+    real_llm = OpenAISynthesisClient(base_url="http://127.0.0.1:9999", api_key="k", model="m")
+    draft = await real_llm.summarize_slot_with_context(day_key="2026-12-10", slot_key="morning", events=rows)
+    assert draft is not None
+    assert captured_prompts and "internal" in captured_prompts[0]
+    assert "直播系统与其运营" in captured_prompts[0]
+    by_title = {t.title: t for t in draft.topics}
+    # LLM 显式标记的内部话题保持 true
+    assert by_title["直播解说方式讨论"].internal is True
+    # 模型漏标但命中开发元讨论规则的条目由确定性兜底置 true
+    assert by_title["上午改代码合入主线"].internal is True
+    # 普通外界资讯不误标
+    assert by_title["新款显卡发售"].internal is False
+
+    # 2. 规则路径：显式 internal 标记优先，无标记时按开发元讨论规则兜底
+    rule_draft = build_rule_draft(rows, known_external_ids=())
+    rule_by_title = {t.title: t for t in rule_draft.topics}
+    assert rule_by_title["整理今天直播间的运营安排"].internal is True
+    assert rule_by_title["在群里说今天上午改代码合入了歌单脚本"].internal is True
+    assert rule_by_title["看到新款显卡正式发售"].internal is False
+
+    await db.close()
+
+
+async def test_internal_topic_flag_persists_and_projects_to_checkout_view(tmp_path) -> None:
+    """验证内部话题标记随整理落库并出现在签出视图话题卡上；普通与群友近况话题不误标。"""
+    clock = MutableClock(_ms(2026, 12, 10, 10, 0))
+    db = MaiGODatabase(tmp_path / "internal_checkout.sqlite3", clock_ms=clock)
+    await db.initialize()
+    identity = IdentityService(db, clock_ms=clock)
+    event_repo = ExperienceEventRepo(clock_ms=clock)
+    topics_repo = TopicSeedRepo(clock_ms=clock)
+    projector = ViewProjector(
+        db,
+        identity=identity,
+        clock_ms=clock,
+        retrieval=HybridRecallService(db, identity=identity, clock_ms=clock),
+    )
+
+    def _seed(conn: sqlite3.Connection) -> list[int]:
+        res = event_repo.ingest_batch(
+            conn,
+            [
+                NewExperienceEvent(
+                    idempotency_key="co-live-1",
+                    branch_id="amaidesu",
+                    occurred_at_ms=_ms(2026, 12, 10, 9, 50),
+                    kind="speech",
+                    actor_role="self",
+                    visibility="public",
+                    summary="和观众讨论要不要把直播解说方式改成聊天流",
+                ),
+                NewExperienceEvent(
+                    idempotency_key="co-news-1",
+                    branch_id="bilibili_ops",
+                    occurred_at_ms=_ms(2026, 12, 10, 9, 55),
+                    kind="browsed",
+                    actor_role="self",
+                    visibility="public",
+                    summary="看到新款显卡正式发售",
+                ),
+                NewExperienceEvent(
+                    idempotency_key="co-peer-1",
+                    branch_id="maibot",
+                    occurred_at_ms=_ms(2026, 12, 10, 9, 58),
+                    kind="speech",
+                    actor_role="peer",
+                    visibility="group",
+                    context_scope="group:888001",
+                    summary="群友说自己周末要去爬山",
+                    actors=[ActorRef(platform="qq", external_id="8100003", display_name="群友丙")],
+                ),
+            ],
+        )
+        return list(res.inserted_ids)
+
+    live_eid, news_eid, peer_eid = await db.run(_seed)
+
+    class _InternalTagLLM:
+        async def summarize_slot_with_context(
+            self,
+            *,
+            day_key,
+            slot_key,
+            events,
+            existing_stances=(),
+            existing_arcs=(),
+            persona_name="麦麦",
+        ):
+            del day_key, slot_key, events, existing_stances, existing_arcs, persona_name
+            return SlotSynthesisDraft(
+                body="12月10日上午聊了直播安排和群友近况。",
+                public_body="12月10日上午聊了直播安排。",
+                group_body="12月10日上午聊了直播安排和群友近况。",
+                topics=[
+                    # 直播系统与运营类话题：由模型标记 internal（解说方式讨论不含开发协作词，验证主判在标记）
+                    TopicCandidate(
+                        title="直播解说方式讨论",
+                        summary="要不要把直播解说改成聊天流",
+                        reaction="",
+                        source_event_id=live_eid,
+                        scope_type="self",
+                        internal=True,
+                    ),
+                    TopicCandidate(
+                        title="新款显卡发售",
+                        summary="看到新款显卡正式发售",
+                        reaction="",
+                        source_event_id=news_eid,
+                        scope_type="world",
+                    ),
+                    TopicCandidate(
+                        title="群友周末爬山",
+                        summary="群友说自己周末要去爬山",
+                        reaction="",
+                        source_event_id=peer_eid,
+                        scope_type="peer",
+                    ),
+                ],
+            )
+
+    synth = ChronicleSynthesizer(
+        db,
+        identity=identity,
+        config=SynthesizerConfig(auto_background=False),
+        clock_ms=clock,
+        llm_client=_InternalTagLLM(),
+    )
+    report = await synth.synthesize_pending()
+    assert report.created_topics == 3
+
+    def _verify_rows(conn: sqlite3.Connection) -> None:
+        all_rows = {t.title: t for t in topics_repo.list_all(conn, status="active", limit=50)}
+        assert all_rows["直播解说方式讨论"].internal is True
+        assert all_rows["新款显卡发售"].internal is False
+        assert all_rows["群友周末爬山"].internal is False
+
+    await db.run(_verify_rows)
+
+    # 直播端签出视图：内部话题卡带 internal=true，普通新闻卡带 internal=false，群友近况按隔离规则不出现
+    live_view = await projector.build_context(branch_id="amaidesu", target_visibility="public")
+    cards_by_title = {t.title: t for t in live_view.fresh_topics}
+    assert cards_by_title["直播解说方式讨论"].internal is True
+    assert cards_by_title["新款显卡发售"].internal is False
+    assert "群友周末爬山" not in cards_by_title
+
+    # QQ 群侧照常可用：群友近况卡在原群可见且不被误标
+    group_view = await projector.build_context(
+        branch_id="maibot",
+        target_visibility="group",
+        context_scope="group:888001",
+        active_actors=[("qq", "8100003")],
+    )
+    group_cards = {t.title: t for t in group_view.fresh_topics}
+    assert group_cards["群友周末爬山"].internal is False
+
+    await db.close()

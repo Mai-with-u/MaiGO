@@ -133,6 +133,8 @@ class TopicSeedRow:
     subject_person_id: Optional[int] = None
     tags: List[str] = field(default_factory=list)
     cross_branch_allowed: bool = True
+    # 内部话题：谈论麦麦自己的直播系统与其运营的条目，签出载荷随话题卡下发，供直播端跳过
+    internal: bool = False
 
 
 @dataclass(frozen=True)

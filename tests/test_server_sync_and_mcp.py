@@ -184,6 +184,9 @@ async def test_auth_events_context_and_sessions_flow(tmp_path) -> None:
             live_data = live_out.json()
             live_id = live_data["checkout_id"]
             assert any("提过一嘴" in c["transition_hint"] for c in live_data["topic_cards"])
+            # 签出载荷的每张话题卡都带内部话题标记字段（旧版消费端不认识该字段也能照常解析）
+            assert live_data["topic_cards"] and all("internal" in c for c in live_data["topic_cards"])
+            assert all(isinstance(c["internal"], bool) for c in live_data["topic_cards"])
 
             hb = await client.post(
                 f"/api/v1/sessions/{live_id}/heartbeat",

@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION: int = 14
+SCHEMA_VERSION: int = 15
 
 EXPECTED_TABLES: tuple[str, ...] = (
     "schema_migrations",
@@ -240,6 +240,8 @@ CREATE TABLE IF NOT EXISTS topic_seeds (
     subject_person_id INTEGER REFERENCES persons(id) ON DELETE SET NULL,
     tags_json TEXT NOT NULL DEFAULT '[]',
     cross_branch_allowed INTEGER NOT NULL DEFAULT 1,
+    -- 内部话题：谈论麦麦自己的直播系统与其运营的条目，直播端签出后据此跳过
+    internal INTEGER NOT NULL DEFAULT 0,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
     expires_at_ms INTEGER NOT NULL

@@ -625,6 +625,18 @@ def _migrate_v14(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def _migrate_v15(conn: sqlite3.Connection) -> None:
+    """升级版本 15：为见闻与待聊话题补充内部话题一列。
+
+    内部话题指谈论麦麦自己的直播系统与其运营的条目；直播端签出后据此跳过，
+    不把内部机制讨论当对外谈资播报。存量条目该列默认 0，签出行为不变。
+    """
+    cols = _column_names(conn, "topic_seeds")
+    if "internal" not in cols:
+        conn.execute("ALTER TABLE topic_seeds ADD COLUMN internal INTEGER NOT NULL DEFAULT 0")
+    conn.commit()
+
+
 MIGRATIONS: List[Tuple[int, MigrationFn]] = [
     (1, _migrate_v1),
     (2, _migrate_v2),
@@ -640,6 +652,7 @@ MIGRATIONS: List[Tuple[int, MigrationFn]] = [
     (12, _migrate_v12),
     (13, _migrate_v13),
     (14, _migrate_v14),
+    (15, _migrate_v15),
 ]
 
 
